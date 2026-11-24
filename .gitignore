@@ -33,3 +33,5 @@ lerna-debug.log*
 .project
 .classpath
 .c9/
+
+/generated/prisma
