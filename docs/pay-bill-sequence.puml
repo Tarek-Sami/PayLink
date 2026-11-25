@@ -1,0 +1,67 @@
+@startuml
+title Pay a Bill Sequence
+
+actor Customer
+participant "PayLink API" as API
+participant "Payment Processing" as PP
+participant "Limit Service" as LS
+participant "Wallet Service" as WS
+participant "Biller Adapter" as BA
+participant "Biller" as B
+database Database as DB
+participant "Notification Service" as NS
+
+Customer -> API : Confirm payment (idempotencyKey)
+API -> PP : Process payment
+PP -> DB : Find payment by idempotencyKey
+
+alt Key already used
+  DB --> PP : Existing payment
+  PP --> API : Return original result
+  API --> Customer : Original payment result
+else New request
+  PP -> LS : Check single and daily limits
+  alt Limit exceeded or insufficient funds
+    LS --> PP : Rejected
+    PP -> DB : Save payment (status = Rejected)
+    PP --> API : Rejection reason
+    API --> Customer : Payment rejected
+  else Checks passed
+    PP -> DB : Save payment (status = Initiated)
+    PP -> WS : Hold funds
+    WS -> DB : Create ledger entry (hold)
+    WS --> PP : Funds held
+    PP -> DB : Update status to Funds Held
+    PP -> BA : Send payment request
+    BA -> B : Pay bill
+    PP -> DB : Update status to Sent To Biller
+
+    alt Biller confirms
+      B --> BA : Success
+      BA --> PP : Success
+      PP -> WS : Capture held funds
+      WS -> DB : Create ledger entry (payment)
+      PP -> DB : Update status to Completed
+      PP -> NS : Send SMS and push (Completed)
+    else Biller refuses
+      B --> BA : Failure
+      BA --> PP : Failure
+      PP -> WS : Release held funds
+      WS -> DB : Create ledger entry (release)
+      PP -> DB : Update status to Failed
+      PP -> NS : Send SMS and push (Failed)
+    else Timeout
+      B -[#red]-> BA : No response
+      BA --> PP : Timeout
+      PP -> DB : Update status to Unknown
+      note right of PP
+        Funds stay held.
+        Re-query after 1, 5, 15 minutes.
+      end note
+    end
+
+    PP --> API : Payment result
+    API --> Customer : Payment result
+  end
+end
+@enduml

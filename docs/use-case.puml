@@ -1,0 +1,73 @@
+@startuml
+title PayLink - Use Case Diagram
+left to right direction
+
+actor Customer
+actor Agent
+actor Admin
+actor "Support Employee" as Support
+actor "Biller" as Biller <<external>>
+actor "Notification Provider" as Notif <<external>>
+
+rectangle "PayLink System" {
+  usecase "Register Account" as UC1
+  usecase "Upgrade Verification Level" as UC2
+  usecase "View Wallet and History" as UC3
+  usecase "Top Up Wallet" as UC4
+  usecase "View Billers and Input Fields" as UC5
+  usecase "Bill Inquiry" as UC6
+  usecase "Pay Bill" as UC7
+  usecase "Hold Funds" as UC8
+  usecase "Check Payment Limits" as UC9
+  usecase "Calculate Fees" as UC10
+  usecase "Handle Biller Timeout" as UC11
+  usecase "Handle Biller Callback" as UC12
+  usecase "Send Notification" as UC13
+  usecase "Request Refund" as UC14
+  usecase "Approve Refund" as UC15
+  usecase "Search Payment History" as UC16
+  usecase "Block / Unblock Account" as UC17
+  usecase "Manage Billers and Services" as UC18
+  usecase "Update Fees and Limits" as UC19
+  usecase "View Daily Statistics" as UC20
+  usecase "Generate Reconciliation Report" as UC21
+  usecase "View Audit Log" as UC22
+}
+
+Customer --> UC1
+Customer --> UC2
+Customer --> UC3
+Customer --> UC4
+Customer --> UC5
+Customer --> UC6
+Customer --> UC7
+Customer --> UC14
+
+Agent --> UC4
+Agent --> UC6
+Agent --> UC7
+
+Support --> UC15
+Support --> UC16
+Support --> UC17
+Support --> UC21
+
+Admin --> UC18
+Admin --> UC19
+Admin --> UC20
+Admin --> UC22
+
+UC7 ..> UC6 : <<include>>
+UC7 ..> UC8 : <<include>>
+UC7 ..> UC9 : <<include>>
+UC6 ..> UC10 : <<include>>
+UC7 ..> UC13 : <<include>>
+UC11 ..> UC7 : <<extend>>
+UC12 ..> UC7 : <<extend>>
+
+UC7 --> Biller
+UC11 --> Biller
+UC12 <-- Biller
+UC21 --> Biller
+UC13 --> Notif
+@enduml
