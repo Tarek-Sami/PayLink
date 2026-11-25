@@ -1,0 +1,31 @@
+@startuml
+title Refund Failed Payment Sequence
+
+actor Customer
+participant "PayLink API" as API
+participant "Payment Processing" as Payment
+database "Database" as DB
+participant "Wallet Service" as Wallet
+participant "Notification Service" as Notify
+
+Customer -> API: Request refund / check failed payment
+API -> Payment: Process failed payment
+
+Payment -> DB: Get payment status
+DB --> Payment: Payment status = Failed
+
+Payment -> Wallet: Release held funds
+Wallet -> DB: Create ledger entry
+Wallet -> DB: Update hold status to Released
+DB --> Wallet: Success
+Wallet --> Payment: Funds released
+
+Payment -> DB: Update payment status to Refunded
+DB --> Payment: Success
+
+Payment -> Notify: Send refund notification
+Notify --> Customer: Refund confirmation
+
+Payment --> API: Refund successful
+API --> Customer: Display updated wallet balance
+@enduml

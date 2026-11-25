@@ -1,0 +1,323 @@
+@startdot
+digraph PayLink {
+
+    graph [
+        label="PayLink - Final Database ER Diagram",
+        labelloc=t,
+        fontsize=24,
+        fontname="Arial",
+        rankdir=TB,
+        splines=ortho,
+        nodesep=0.85,
+        ranksep=1.15,
+        pad=0.5,
+        bgcolor="white",
+        newrank=true,
+        outputorder=edgesfirst
+    ];
+
+    edge [
+        dir=none,
+        color="#64748B",
+        penwidth=1.2,
+        fontname="Arial",
+        fontsize=9,
+        labelfontcolor="#334155"
+    ];
+
+    // =========================================
+    // ENTITIES - BLUE
+    // =========================================
+
+    node [
+        shape=record,
+        style="filled",
+        fillcolor="#DCEBFA",
+        color="#2874A6",
+        fontcolor="#17365D",
+        fontname="Arial",
+        fontsize=9,
+        penwidth=1.3,
+        margin="0.13,0.09"
+    ];
+
+    // USERS AND WALLET
+
+    Users [
+        label="{Users|PK user_id : BIGINT\lfull_name : VARCHAR\lemail : VARCHAR (UQ)\lpassword_hash : VARCHAR\lrole : VARCHAR\lFK verification_level : VARCHAR\laccount_status : VARCHAR\lblocked_until : DATETIME\lblock_reason : VARCHAR\lcreated_at : DATETIME\l}"
+    ];
+
+    Wallets [
+        label="{Wallets|PK wallet_id : BIGINT\lFK user_id : BIGINT (UQ)\lcurrency : VARCHAR\lwallet_status : VARCHAR\l}"
+    ];
+
+    PaymentPolicies [
+        label="{Payment Policies|PK policy_id : BIGINT\lverification_level : VARCHAR (UQ)\ldaily_limit : DECIMAL\lmin_payment : DECIMAL\lmax_payment : DECIMAL\lvelocity_limit : INT\lvelocity_window : INT\lblock_duration : INT\l}"
+    ];
+
+    WalletTopUps [
+        label="{Wallet Top-Ups|PK topup_id : BIGINT\lFK wallet_id : BIGINT\lFK initiated_by : BIGINT\lmethod : VARCHAR\lamount : DECIMAL\lstatus : VARCHAR\lexternal_reference : VARCHAR\lcreated_at : DATETIME\l}"
+    ];
+
+    LedgerEntries [
+        label="{Ledger Entries|PK entry_id : BIGINT\lFK wallet_id : BIGINT\lFK payment_id : BIGINT (NULL)\lFK topup_id : BIGINT (NULL)\lFK refund_id : BIGINT (NULL)\lentry_type : VARCHAR\lbalance_type : VARCHAR\lamount : DECIMAL\lbalance_after : DECIMAL\lreference : VARCHAR\lcreated_at : DATETIME\l}"
+    ];
+
+    // BILLER CATALOG AND FEES
+
+    Billers [
+        label="{Billers|PK biller_id : BIGINT\lname : VARCHAR\lprotocol : VARCHAR\lstatus : VARCHAR\lcallback_url : VARCHAR\l}"
+    ];
+
+    Services [
+        label="{Services|PK service_id : BIGINT\lFK biller_id : BIGINT\lservice_name : VARCHAR\lmin_amount : DECIMAL\lmax_amount : DECIMAL\lstatus : VARCHAR\l}"
+    ];
+
+    ServiceInputFields [
+        label="{Service Input Fields|PK field_id : BIGINT\lFK service_id : BIGINT\lfield_name : VARCHAR\lfield_type : VARCHAR\lis_required : BOOLEAN\lvalidation_rule : VARCHAR\l}"
+    ];
+
+    FeeRules [
+        label="{Fee Rules|PK fee_id : BIGINT\lFK service_id : BIGINT (NULL)\lFK biller_id : BIGINT (NULL)\lrule_scope : VARCHAR\lfee_type : VARCHAR\lfee_value : DECIMAL\lminimum_fee : DECIMAL\lmin_amount : DECIMAL\lmax_amount : DECIMAL\lstart_date : DATE\lend_date : DATE\lis_active : BOOLEAN\l}"
+    ];
+
+    // PAYMENT PROCESSING
+
+    BillInquiries [
+        label="{Bill Inquiries|PK inquiry_id : BIGINT\lFK user_id : BIGINT\lFK service_id : BIGINT\lcustomer_reference : VARCHAR\lbill_amount : DECIMAL\linquiry_status : VARCHAR\lcreated_at : DATETIME\l}"
+    ];
+
+    Payments [
+        label="{Payments|PK payment_id : BIGINT\lFK agent_id : BIGINT (NULL)\lFK inquiry_id : BIGINT (UQ)\lidempotency_key : VARCHAR (UQ)\lbiller_reference : VARCHAR\lamount : DECIMAL\lfee : DECIMAL\ltotal : DECIMAL\lstatus : VARCHAR\lretry_count : INT\lnext_retry_at : DATETIME\lcreated_at : DATETIME\l}"
+    ];
+
+    PaymentHolds [
+        label="{Payment Holds|PK hold_id : BIGINT\lFK payment_id : BIGINT (UQ)\lFK wallet_id : BIGINT\lamount : DECIMAL\lstatus : VARCHAR\lcreated_at : DATETIME\lreleased_at : DATETIME\l}"
+    ];
+
+    Commissions [
+        label="{Commissions|PK commission_id : BIGINT\lFK payment_id : BIGINT (UQ)\lFK agent_id : BIGINT\lcommission_rate : DECIMAL\lamount : DECIMAL\lstatus : VARCHAR\lcreated_at : DATETIME\l}"
+    ];
+
+    RefundRequests [
+        label="{Refund Requests|PK refund_id : BIGINT\lFK payment_id : BIGINT\lFK customer_id : BIGINT\lFK reviewed_by : BIGINT (NULL)\lamount : DECIMAL\lreason : VARCHAR\lstatus : VARCHAR\lrequested_at : DATETIME\lreviewed_at : DATETIME\l}"
+    ];
+
+    // INTEGRATION AND NOTIFICATIONS
+
+    CallbackEvents [
+        label="{Callback Events|PK callback_id : BIGINT\lFK payment_id : BIGINT\lexternal_reference : VARCHAR\levent_key : VARCHAR (UQ)\levent_type : VARCHAR\levent_status : VARCHAR\lreceived_at : DATETIME\l}"
+    ];
+
+    Notifications [
+        label="{Notifications|PK notification_id : BIGINT\lFK payment_id : BIGINT\lFK user_id : BIGINT\lchannel : VARCHAR\lstatus : VARCHAR\lretry_count : INT\lsent_at : DATETIME\l}"
+    ];
+
+    // SETTLEMENT AND AUDIT
+
+    SettlementFiles [
+        label="{Settlement Files|PK settlement_id : BIGINT\lFK biller_id : BIGINT\lfile_name : VARCHAR\lreceived_at : DATETIME\lfile_status : VARCHAR\l}"
+    ];
+
+    SettlementRecords [
+        label="{Settlement Records|PK record_id : BIGINT\lFK settlement_id : BIGINT\lFK payment_id : BIGINT (NULL)\lexternal_reference : VARCHAR\lamount : DECIMAL\lpayment_status : VARCHAR\l}"
+    ];
+
+    ReconciliationReports [
+        label="{Reconciliation Reports|PK report_id : BIGINT\lFK settlement_id : BIGINT\lreport_date : DATE\lmatched_count : INT\lunmatched_count : INT\ltotal_difference : DECIMAL\lreport_status : VARCHAR\l}"
+    ];
+
+    AuditLogs [
+        label="{Audit Logs|PK audit_id : BIGINT\lFK actor_user_id : BIGINT (NULL)\laction : VARCHAR\lentity_type : VARCHAR\lentity_reference : VARCHAR\lreason : VARCHAR\lcreated_at : DATETIME\l}"
+    ];
+
+    // =========================================
+    // RELATIONSHIPS - RED DIAMONDS
+    // =========================================
+
+    node [
+        shape=diamond,
+        style=filled,
+        fillcolor="#F4CCCC",
+        color="#CC3333",
+        fontcolor="#7F1D1D",
+        fontname="Arial",
+        fontsize=9,
+        penwidth=1.3,
+        width=1.05,
+        height=0.6,
+        margin=0.05
+    ];
+
+    Owns [label="Owns"];
+    Applies [label="Applies"];
+    ReceivesTopUp [label="Receives"];
+    Initiates [label="Initiates"];
+    Records [label="Records"];
+    Provides [label="Provides"];
+    Requires [label="Requires"];
+    ServiceFee [label="Has Rules"];
+    BillerPromotion [label="Promotion"];
+    Makes [label="Makes"];
+    Processes [label="Processes"];
+    Creates [label="Creates"];
+    AgentPayment [label="Agent"];
+    Reserves [label="Reserves"];
+    Holds [label="Holds"];
+    PaymentLedger [label="Generates"];
+    TopUpLedger [label="Generates"];
+    RefundLedger [label="Generates"];
+    Earns [label="Earns"];
+    Requests [label="Requests"];
+    Reviews [label="Reviews"];
+    RefundOf [label="Refunds"];
+    Triggers [label="Triggers"];
+    ReceivesNotification [label="Receives"];
+    ReceivesCallback [label="Callback"];
+    SendsFile [label="Sends"];
+    Contains [label="Contains"];
+    Matches [label="Matches"];
+    Produces [label="Produces"];
+    Performs [label="Performs"];
+
+    // =========================================
+    // RELATIONSHIPS AND CARDINALITIES
+    // =========================================
+
+    // USERS AND WALLET
+
+    Users -> Owns [taillabel="1"];
+    Owns -> Wallets [headlabel="1"];
+
+    PaymentPolicies -> Applies [taillabel="1"];
+    Applies -> Users [headlabel="M"];
+
+    // TOP UPS AND LEDGER
+
+    Wallets -> ReceivesTopUp [taillabel="1"];
+    ReceivesTopUp -> WalletTopUps [headlabel="M"];
+
+    Users -> Initiates [taillabel="1"];
+    Initiates -> WalletTopUps [headlabel="M"];
+
+    Wallets -> Records [taillabel="1"];
+    Records -> LedgerEntries [headlabel="M"];
+
+    WalletTopUps -> TopUpLedger [taillabel="1"];
+    TopUpLedger -> LedgerEntries [headlabel="0..M"];
+
+    // BILLER CATALOG
+
+    Billers -> Provides [taillabel="1"];
+    Provides -> Services [headlabel="M"];
+
+    Services -> Requires [taillabel="1"];
+    Requires -> ServiceInputFields [headlabel="M"];
+
+    Services -> ServiceFee [taillabel="1"];
+    ServiceFee -> FeeRules [headlabel="0..M"];
+
+    Billers -> BillerPromotion [taillabel="1"];
+    BillerPromotion -> FeeRules [headlabel="0..M"];
+
+    // INQUIRIES AND PAYMENTS
+
+    Users -> Makes [taillabel="1"];
+    Makes -> BillInquiries [headlabel="M"];
+
+    Services -> Processes [taillabel="1"];
+    Processes -> BillInquiries [headlabel="M"];
+
+    BillInquiries -> Creates [taillabel="1"];
+    Creates -> Payments [headlabel="0..1"];
+
+    // AGENT
+
+    Users -> AgentPayment [taillabel="0..M"];
+    AgentPayment -> Payments [headlabel="0..1"];
+
+    // HOLDS
+
+    Payments -> Reserves [taillabel="1"];
+    Reserves -> PaymentHolds [headlabel="0..1"];
+
+    Wallets -> Holds [taillabel="1"];
+    Holds -> PaymentHolds [headlabel="M"];
+
+    // PAYMENT LEDGER
+
+    Payments -> PaymentLedger [taillabel="1"];
+    PaymentLedger -> LedgerEntries [headlabel="0..M"];
+
+    // COMMISSIONS
+
+    Payments -> Earns [taillabel="1"];
+    Earns -> Commissions [headlabel="0..1"];
+
+    Users -> Requests [taillabel="1"];
+    Requests -> Commissions [headlabel="M"];
+
+    // REFUNDS
+
+    Payments -> RefundOf [taillabel="1"];
+    RefundOf -> RefundRequests [headlabel="M"];
+
+    Users -> Reviews [taillabel="0..M"];
+    Reviews -> RefundRequests [headlabel="0..1"];
+
+    Users -> Requests [taillabel="1"];
+    Requests -> RefundRequests [headlabel="M"];
+
+    RefundRequests -> RefundLedger [taillabel="1"];
+    RefundLedger -> LedgerEntries [headlabel="0..M"];
+
+    // NOTIFICATIONS AND CALLBACKS
+
+    Payments -> Triggers [taillabel="1"];
+    Triggers -> Notifications [headlabel="M"];
+
+    Users -> ReceivesNotification [taillabel="1"];
+    ReceivesNotification -> Notifications [headlabel="M"];
+
+    Payments -> ReceivesCallback [taillabel="1"];
+    ReceivesCallback -> CallbackEvents [headlabel="M"];
+
+    // SETTLEMENT
+
+    Billers -> SendsFile [taillabel="1"];
+    SendsFile -> SettlementFiles [headlabel="M"];
+
+    SettlementFiles -> Contains [taillabel="1"];
+    Contains -> SettlementRecords [headlabel="M"];
+
+    Payments -> Matches [taillabel="0..M"];
+    Matches -> SettlementRecords [headlabel="0..1"];
+
+    SettlementFiles -> Produces [taillabel="1"];
+    Produces -> ReconciliationReports [headlabel="M"];
+
+    // AUDIT
+
+    Users -> Performs [taillabel="0..M"];
+    Performs -> AuditLogs [headlabel="0..1"];
+
+    // =========================================
+    // LAYOUT GROUPING
+    // =========================================
+
+    { rank=same; Users; PaymentPolicies; }
+    { rank=same; Wallets; WalletTopUps; LedgerEntries; }
+
+    { rank=same; Billers; Services; FeeRules; }
+    { rank=same; ServiceInputFields; BillInquiries; }
+
+    { rank=same; Payments; PaymentHolds; }
+    { rank=same; Commissions; RefundRequests; }
+
+    { rank=same; Notifications; CallbackEvents; }
+
+    { rank=same; SettlementFiles; SettlementRecords; }
+    { rank=same; ReconciliationReports; AuditLogs; }
+
+}
+@enddot
