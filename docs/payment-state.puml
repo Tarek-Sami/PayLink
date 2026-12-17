@@ -1,0 +1,47 @@
+@startuml
+title PayLink - Payment State Diagram
+
+left to right direction
+
+skinparam shadowing false
+skinparam nodesep 90
+skinparam ranksep 100
+skinparam dpi 150
+skinparam state {
+    BackgroundColor #EAF2F8
+    BorderColor #2874A6
+    FontSize 14
+    RoundCorner 15
+}
+
+state "Initiated" as I
+state "Funds Held" as H
+state "Sent To Biller" as S
+state "Unknown" as U
+state "Completed" as C
+state "Failed" as F
+state "Rejected" as R
+state "Refunded" as RF
+
+[*] --> I
+
+I --> H : Checks pass\nSufficient funds
+I --> R : Checks fail\nInsufficient funds
+
+H --> S : Payment request sent
+
+S --> C : Biller confirms
+S --> F : Biller refuses\n(Release held funds)
+S --> U : Timeout (10 seconds)
+
+U --> C : Later confirmation
+U --> F : Later refusal or not found\n(Release held funds)
+
+C --> RF : Support approves refund\n& refund processed
+
+C --> [*]
+F --> [*]
+R --> [*]
+RF --> [*]
+
+@enduml

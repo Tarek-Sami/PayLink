@@ -1,0 +1,202 @@
+@startuml
+title PayLink - Domain Class Diagram
+skinparam classAttributeIconSize 0
+
+enum VerificationLevel {
+  BASIC
+  VERIFIED
+}
+
+enum PaymentStatus {
+  INITIATED
+  FUNDS_HELD
+  SENT_TO_BILLER
+  UNKNOWN
+  COMPLETED
+  FAILED
+  REFUNDED
+  REJECTED
+}
+
+enum HoldStatus {
+  HELD
+  RELEASED
+  CAPTURED
+}
+
+enum FeeType {
+  FIXED
+  PERCENTAGE
+  TIERED
+}
+
+enum Role {
+  CUSTOMER
+  AGENT
+  ADMIN
+  SUPPORT
+}
+
+class User {
+  - userId : Long
+  - name : String
+  - phone : String
+  - role : Role
+  - verificationLevel : VerificationLevel
+  - blocked : boolean
+  + block()
+  + unblock()
+  + upgradeVerification()
+}
+
+class Wallet {
+  - walletId : Long
+  - currency : String
+  + getAvailableBalance() : Money
+  + getHeldBalance() : Money
+}
+
+class LedgerEntry {
+  - entryId : Long
+  - type : String
+  - amount : Money
+  - createdAt : DateTime
+}
+
+class FundsHold {
+  - holdId : Long
+  - amount : Money
+  - status : HoldStatus
+  + release()
+}
+
+class Biller {
+  - billerId : Long
+  - name : String
+  - active : boolean
+}
+
+class BillerService {
+  - serviceId : Long
+  - name : String
+  - active : boolean
+}
+
+class ServiceInputField {
+  - fieldName : String
+  - fieldType : String
+  - required : boolean
+}
+
+class BillInquiry {
+  - inquiryId : Long
+  - billAmount : Money
+  - fee : Money
+  - total : Money
+}
+
+class Payment {
+  - paymentId : Long
+  - referenceNo : String
+  - idempotencyKey : String
+  - amount : Money
+  - fee : Money
+  - status : PaymentStatus
+  + changeStatus(newStatus)
+}
+
+class Commission {
+  - commissionId : Long
+  - amount : Money
+}
+
+class FeeRule {
+  - ruleId : Long
+  - type : FeeType
+  - value : Decimal
+}
+
+class Promotion {
+  - promoId : Long
+  - promoFee : Decimal
+  - startDate : Date
+  - endDate : Date
+}
+
+class PaymentLimit {
+  - singleLimit : Money
+  - dailyLimit : Money
+  - level : VerificationLevel
+}
+
+class RefundRequest {
+  - refundId : Long
+  - reason : String
+  - status : String
+}
+
+class Notification {
+  - notificationId : Long
+  - channel : String
+  - status : String
+  - retryCount : int
+}
+
+class AuditLog {
+  - logId : Long
+  - actor : String
+  - action : String
+  - reason : String
+  - createdAt : DateTime
+}
+
+class SettlementRecord {
+  - recordId : Long
+  - externalRef : String
+  - amount : Money
+}
+
+class ReconciliationReport {
+  - reportId : Long
+  - date : Date
+  - differences : int
+}
+
+interface BillerAdapter {
+  + inquire(request) : BillResponse
+  + pay(request) : PayResponse
+  + queryStatus(ref) : PayResponse
+}
+
+class ElectroCoAdapter
+class AquaCoAdapter
+class TopUpNetAdapter
+
+BillerAdapter <|.. ElectroCoAdapter
+BillerAdapter <|.. AquaCoAdapter
+BillerAdapter <|.. TopUpNetAdapter
+
+User "1" -- "1" Wallet : owns
+Wallet "1" -- "*" LedgerEntry : records
+Wallet "1" -- "*" FundsHold : holds
+Payment "1" -- "0..1" FundsHold : reserves
+User "1" -- "*" Payment : makes
+User "0..1" -- "*" Payment : agent assists
+Biller "1" -- "*" BillerService : offers
+BillerService "1" -- "*" ServiceInputField : requires
+BillerService "1" -- "*" FeeRule : has
+BillerService "1" -- "*" Promotion : may have
+Payment "*" -- "1" BillerService : pays for
+BillInquiry "*" -- "1" BillerService
+User "1" -- "*" BillInquiry : requests
+Payment "1" -- "0..1" Commission : generates
+Commission "*" -- "1" User : earned by agent
+Payment "1" -- "*" LedgerEntry : creates
+Payment "1" -- "*" Notification : triggers
+Payment "1" -- "*" RefundRequest : may have
+Biller "1" -- "1" BillerAdapter : uses
+Biller "1" -- "*" SettlementRecord : provides
+ReconciliationReport "1" -- "*" SettlementRecord : compares
+PaymentLimit "*" -- "*" User : applies to
+User "1" -- "*" AuditLog : performs
+@enduml

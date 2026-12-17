@@ -1,0 +1,48 @@
+@startuml
+title TopUpNet Async Payment & Duplicate Callback Sequence
+
+actor Customer
+participant "PayLink API" as API
+participant "Payment Processing" as PP
+participant "Biller Gateway" as BG
+participant "TopUpNet Adapter" as TA
+participant "TopUpNet Mock" as TN
+participant "Wallet Service" as WS
+database "PostgreSQL" as DB
+
+Customer -> API : POST /api/v1/payments (Idempotency-Key)
+API -> PP : payBill()
+PP -> WS : holdFunds() [SENT_TO_BILLER]
+PP -> BG : pay()
+BG -> TA : pay()
+TA -> TN : POST /api/topup
+TN --> TA : 202 Accepted (providerRef)
+TA --> PP : outcome = ACCEPTED
+PP --> API : 201 (status = SENT_TO_BILLER)
+API --> Customer : Payment accepted (processing async)
+
+... Asynchronous Confirmation ...
+
+TN -> API : POST /api/v1/callbacks/topupnet (eventId, HMAC signature)
+API -> BG : verifyAndParseCallback("TOPUPNET")
+BG -> TA : verifyCallback(headers, rawBody)
+TA --> BG : VerifiedCallback(SUCCESS / FAILED)
+BG --> API : VerifiedCallback
+API -> PP : handleBillerCallback()
+PP -> DB : Lock payment row FOR UPDATE & insert CallbackEvent(eventKey)
+alt First valid callback for SENT_TO_BILLER / UNKNOWN
+  alt status = SUCCESS
+    PP -> WS : captureHold() + creditCommission()
+    PP -> DB : Update Payment = COMPLETED + OutboxEvent
+  else status = FAILED
+    PP -> WS : releaseHold()
+    PP -> DB : Update Payment = FAILED + OutboxEvent
+  end
+  PP --> API : PROCESSED
+  API --> TN : 200 OK
+else Duplicate eventKey (P2002) or Payment already terminal
+  PP -> DB : Ignore duplicate / record IGNORED_TERMINAL
+  PP --> API : IGNORED_DUPLICATE / IGNORED_TERMINAL
+  API --> TN : 200 OK (no duplicate charge or release)
+end
+@enduml

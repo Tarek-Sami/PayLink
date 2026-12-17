@@ -1,0 +1,151 @@
+name: CI/CD
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-lint-test:
+    name: Build, Lint, Test & Coverage
+    runs-on: ubuntu-latest
+
+    env:
+      NODE_ENV: test
+      JWT_SECRET: ci-test-jwt-secret-change-in-prod
+      BILLER_TIMEOUT_MS: "2000"
+      ELECTROCO_API_VERSION: v2
+      ELECTROCO_V2_SECRET: ci-electroco-v2-secret
+      TOPUPNET_CALLBACK_SECRET: ci-topupnet-cb-secret
+      POSTGRES_USER: paylink_user
+      POSTGRES_PASSWORD: ci_postgres_password
+      POSTGRES_DB: paylink_test
+      DATABASE_URL: postgresql://paylink_user:ci_postgres_password@127.0.0.1:5432/paylink_test?schema=public
+      RABBITMQ_TEST_URL: amqp://paylink_mq:paylink_mq_pass@127.0.0.1:5673
+
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: paylink_user
+          POSTGRES_PASSWORD: ci_postgres_password
+          POSTGRES_DB: paylink_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U paylink_user -d paylink_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+      rabbitmq:
+        image: rabbitmq:3-management-alpine
+        env:
+          RABBITMQ_DEFAULT_USER: paylink_mq
+          RABBITMQ_DEFAULT_PASS: ci_rabbitmq_password
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd="rabbitmq-diagnostics -q ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies reproducibly
+        run: npm ci
+
+      - name: Generate Prisma Client and apply isolated CI migrations
+        run: |
+          npx prisma generate
+          npx prisma migrate deploy
+
+      - name: Build NestJS application
+        run: npm run build
+
+      - name: Run linter
+        run: npm run lint
+
+      - name: Start isolated RabbitMQ test container for restart/recovery tests
+        run: docker compose -f docker-compose.test.yml up -d --wait
+
+      - name: Run unit and integration tests with coverage
+        run: npm run test:cov
+
+      - name: Enforce >70% line coverage threshold
+        run: node scripts/ci/check-coverage.mjs
+
+      - name: Run end-to-end tests against isolated CI PostgreSQL
+        run: npm run test:e2e
+
+      - name: Tear down isolated RabbitMQ test container
+        if: always()
+        run: docker compose -f docker-compose.test.yml down -v
+
+      - name: Validate Docker Compose configuration and build images
+        env:
+          POSTGRES_USER: paylink_user
+          POSTGRES_PASSWORD: ci_postgres_password
+          POSTGRES_DB: paylink_test
+          JWT_SECRET: ci-compose-validate-only
+        run: |
+          docker compose config --quiet
+          docker build --target production -t paylink-app:ci .
+          docker build --target migrator -t paylink-migrator:ci .
+
+      - name: Upload coverage report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jest-coverage
+          path: coverage/
+
+  deploy-local:
+    name: Local Compose Deployment & Health Checks (main)
+    needs: build-lint-test
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: self-hosted
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Preserve rollback image tag
+        run: |
+          if docker image inspect paylink-app:local >/dev/null 2>&1; then
+            docker tag paylink-app:local paylink-app:rollback || true
+          fi
+
+      - name: Build images and apply explicit database migrations
+        run: |
+          docker compose build
+          docker compose --profile ops run --rm migrator
+
+      - name: Start full stack with health checks
+        run: docker compose up -d --wait
+
+      - name: Verify API, PostgreSQL, RabbitMQ, and Mock Biller health (with rollback on failure)
+        run: |
+          set -eu
+          verify() {
+            curl -sf http://127.0.0.1:${HOST_API_PORT:-3000}/health >/dev/null
+            docker compose exec -T postgres pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+            docker compose exec -T rabbitmq rabbitmq-diagnostics -q ping
+            docker compose exec -T mock-billers node -e "Promise.all(['http://127.0.0.1:4001/health','http://127.0.0.1:4002/health','http://127.0.0.1:4003/health'].map(u=>fetch(u).then(r=>r.ok?0:1))).then(c=>process.exit(c.some(Boolean)?1:0))"
+          }
+          if ! verify; then
+            echo "Deployment health verification failed; executing image rollback..."
+            if docker image inspect paylink-app:rollback >/dev/null 2>&1; then
+              docker tag paylink-app:rollback paylink-app:local
+              PAYLINK_IMAGE=paylink-app:rollback docker compose up -d --no-build --wait app mock-billers
+            fi
+            exit 1
+          fi

@@ -1,0 +1,45 @@
+@startuml
+title Refund Completed Payment Sequence
+
+actor Customer
+actor "Support Employee" as Support
+participant "PayLink API" as API
+participant "Payment Processing" as Payment
+database "Database" as DB
+participant "Wallet Service" as Wallet
+participant "Event Bus / Outbox" as Outbox
+participant "Notification Service" as Notify
+
+Customer -> API: Submit refund request (paymentRef, reason)
+API -> Payment: Create refund request
+Payment -> DB: Verify payment status = Completed\nand no prior approved/processed refund
+DB --> Payment: Valid completed payment
+Payment -> DB: Save RefundRequest (status = PENDING)
+Payment --> API: Refund request submitted (PENDING)
+API --> Customer: Refund request pending support review
+
+Support -> API: Approve refund request (refundId, decision)
+API -> Payment: Process approved refund
+
+Payment -> DB: Begin DB transaction & lock payment + wallet
+Payment -> DB: Re-check payment status = Completed\nand RefundRequest not already PROCESSED
+alt Already refunded or invalid state
+  DB --> Payment: Duplicate / invalid refund
+  Payment --> API: Conflict error (409)
+  API --> Support: Refund rejected (duplicate prevented)
+else Eligible for refund
+  Payment -> Wallet: Credit refund amount to available balance
+  Wallet -> DB: Create LedgerEntry (REFUND_CREDIT, refundId)
+  Wallet -> DB: Update Wallet available_balance
+  DB --> Wallet: Success
+  Wallet --> Payment: Refund credited
+  Payment -> DB: Update RefundRequest status = PROCESSED (reviewedBy, reviewedAt)
+  Payment -> DB: Update Payment status = Refunded
+  Payment -> DB: Insert AuditLog + OutboxEvent (payment.refunded)
+  Payment -> DB: Commit transaction
+  Payment --> API: Refund processed
+  API --> Support: Refund approved & processed
+  Outbox -> Notify: Publish payment.refunded
+  Notify --> Customer: Send refund confirmation notification
+end
+@enduml

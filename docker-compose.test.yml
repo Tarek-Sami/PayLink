@@ -1,0 +1,22 @@
+name: paylink-test
+services:
+  rabbitmq-test:
+    image: rabbitmq:3-management-alpine
+    container_name: paylink-rabbitmq-test
+    ports:
+      - "5673:5672"
+      - "15673:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: paylink_mq
+      RABBITMQ_DEFAULT_PASS: paylink_mq_pass
+    volumes:
+      - rabbitmq_test_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+volumes:
+  rabbitmq_test_data:
