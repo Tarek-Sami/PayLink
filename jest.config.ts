@@ -36,6 +36,7 @@ const config: Config = {
     'libs/**/*.(t|j)s',
     'apps/**/*.(t|j)s',
   ],
+  coverageReporters: ['text', 'lcov', 'json-summary'],
   coverageDirectory: './coverage',
   testEnvironment: 'node',
 };

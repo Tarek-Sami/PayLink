@@ -1,0 +1,28 @@
+services:
+  app:
+    ports: !reset []
+    expose:
+      - "3000"
+    deploy:
+      replicas: ${PAYLINK_APP_REPLICAS:-3}
+    environment:
+      DB_CONNECTION_LIMIT: ${DB_CONNECTION_LIMIT:-25}
+
+  lb:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    networks:
+      - paylink_net
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "${HOST_API_PORT:-3000}:3000"
+    volumes:
+      - ./scripts/perf/nginx.conf:/etc/nginx/nginx.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/health >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
