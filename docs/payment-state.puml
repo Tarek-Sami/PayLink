@@ -1,4 +1,3 @@
-
 @startuml
 title PayLink - Payment State Diagram
 
@@ -32,15 +31,16 @@ I --> R : Checks fail\nInsufficient funds
 H --> S : Payment request sent
 
 S --> C : Biller confirms
-S --> F : Biller refuses
+S --> F : Biller refuses\n(Release held funds)
 S --> U : Timeout (10 seconds)
 
 U --> C : Later confirmation
-U --> F : Later refusal\nor no payment found
+U --> F : Later refusal or not found\n(Release held funds)
 
-F --> RF : Release held funds
+C --> RF : Support approves refund\n& refund processed
 
 C --> [*]
+F --> [*]
 R --> [*]
 RF --> [*]
 

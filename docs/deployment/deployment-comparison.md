@@ -1,0 +1,26 @@
+# PayLink Deployment Strategy Comparison
+
+> **Scope & Estimation Basis:** Estimates below use clearly stated student/prototype workload assumptions rather than live cloud provider billing quotes, which vary by region, free-tier eligibility, and reserved capacity.
+
+---
+
+## 1. Stated Assumptions
+
+- **Workload Profile:** University/MVP fintech backend with PayLink Modular Monolith (`Node.js 22`), PostgreSQL 17 (with `5–20 GB` transactional ledger/audit growth), RabbitMQ (`amqplib`), and 3 lightweight mock biller HTTP processes (`~1.5–2.5 GB` active RAM combined).
+- **OCI Instance Reference (Confirmed Hardware):** Existing Oracle Cloud Infrastructure (OCI) Free-Tier/Always-Free ARM64 VM (`VM.Standard.A1.Flex`, `2 OCPUs`, `12 GB RAM`, `Ubuntu 24.04 Minimal`, `il-jerusalem-1`, `2 Gbps` NIC, Public IPv4 assigned; boot volume & domain pending verification).
+- **Managed Container Option:** Single-region PaaS/Managed Container Runtime (e.g., AWS ECS Fargate / Cloud Run / DigitalOcean App Platform / Azure Container Apps with `1–2 vCPU`, `2–4 GB RAM` + managed Postgres + managed RabbitMQ/AMQP add-on).
+
+---
+
+## 2. Side-by-Side Comparison
+
+| Criterion | 1. Local Docker Compose (Team Workstation) | 2. Oracle Cloud VM (Confirmed ARM64 `2 OCPU / 12 GB RAM`) | 3. Managed Container Service + Managed DB/Broker |
+| --- | --- | --- | --- |
+| **Estimated Monthly Cost** | **\$0 / month** (runs on existing team laptops; uses local CPU/electricity only). | **\$0 – \$15 / month** estimated: existing `VM.Standard.A1.Flex` (`2 OCPU / 12 GB`) fits within Always-Free limits in many accounts; optional custom domain (`~\$10–15/yr`) and extra block/backup storage. | **~\$60 – \$150+ / month** estimated across managed container compute (`\$25–50`), managed PostgreSQL (`\$15–40`), managed AMQP (`\$15–50`), and load balancer/egress. |
+| **Scaling** | Single laptop hardware limit; local Stage 7.1 `k6` load testing showed Windows Docker Desktop WSL2 virtual-disk `WALWrite`/`WalSync` contention capped 2 scaled `app` replicas at `88.85 req/s` clean (`98.01 req/s` peak vs. `100 pps` target). | Vertical headroom up to `2 OCPUs / 12 GB RAM` (~2–3 GB used by stack, leaving ~9 GB free); native Linux block I/O avoids WSL2 virtualization, though sustained throughput on the 2-OCPU OCI host has not yet been benchmarked. No automatic multi-node scale without adding a second VM + external LB. | Rapid horizontal auto-scaling of stateless API containers (`app` replicas) via managed LB; DB scales vertically or via read replicas. |
+| **Availability** | Single point of failure tied to laptop power, sleep mode, and Wi-Fi. Zero public uptime SLA. | Single VM availability (`restart: unless-stopped`, health checks, systemd/Docker auto-start). Vulnerable to host reboots/OS patching unless multi-AZ redundancy is added. | High availability (`99.9%+` multi-AZ SLA on managed Postgres, AMQP, and container orchestrator) with zero-downtime rolling deployments. |
+| **Operational Complexity** | **Low:** Two-command startup (`cp .env.example .env && docker compose up --build -d`) once schema migrated. | **Medium:** Team must maintain Ubuntu 24.04 security patches, `ufw`/OCI VCN security lists, Nginx + Let's Encrypt TLS renewals, SSH deploy keys, and `pg_dump` cron backups. | **Low-Medium:** Provider handles OS patching, TLS termination, container orchestration, and DB backups; higher initial IAM/network IaC setup. |
+| **Security** | PostgreSQL bound to `127.0.0.1:5432`; RabbitMQ & mock billers strictly internal; `.env` not committed; lacks real internet TLS without tunnel. | Public Nginx (`443` HTTPS Let's Encrypt) fronts `app:3000`; `5432`/`5672`/`15672`/`4001–4003` remain strictly internal on `paylink_net`; hardened via OCI Security List + host `iptables`. | Managed VPC private subnets for DB/RabbitMQ, KMS-backed secret injection, WAF/DDoS protection, automatic TLS certificates. |
+| **Data Persistence** | Local named Docker volumes (`postgres_data`, `rabbitmq_data`). Data dies if laptop disk fails or `down -v` is run. | Persistent OCI boot/block volume mounted for `postgres_data` & `rabbitmq_data`; requires scripted daily `pg_dump` backups to OCI Object Storage (`docs/deployment/oracle-cloud-deployment-plan.md`). | Automated managed point-in-time recovery (PITR), snapshots, and replicated storage for PostgreSQL & RabbitMQ. |
+| **Primary Risks** | Port/laptop unavailability during live demo; `down -v` accidental wipe; not representative of Linux production latency. | Single-VM outage risk, OCI Ubuntu default `iptables` blocking `80/443`, ARM64 multi-arch image mismatch if built only on `amd64`, SSH key compromise. | Budget overruns / free-credit exhaustion for student project; vendor lock-in; billing surprises during load tests. |
+| **Suitability for PayLink** | **Ideal for Phase 2 development, automated CI/local integration, and classroom offline demo fallback.** | **Best production/staging choice for this project:** leverages confirmed `12 GB` ARM64 server at minimal/zero cost with real HTTPS while preserving single Compose deploy semantics. | **Overkill for university MVP** due to recurring monthly cost; ideal later if PayLink scales into multi-region commercial production. |
