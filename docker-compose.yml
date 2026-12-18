@@ -49,7 +49,7 @@ services:
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
     healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
       interval: 15s
       timeout: 5s
       retries: 10
@@ -89,12 +89,13 @@ services:
       start_period: 5s
 
   migrator:
-    profiles: ["ops"]
     build:
       context: .
       dockerfile: Dockerfile
       target: migrator
     image: ${PAYLINK_MIGRATOR_IMAGE:-paylink-migrator:local}
+    restart: "no"
+    command: ["sh", "-c", "./node_modules/.bin/prisma migrate deploy && ./node_modules/.bin/ts-node prisma/seed.ts"]
     networks:
       - paylink_net
     depends_on:
@@ -106,6 +107,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_HOST: postgres
       POSTGRES_PORT: 5432
+      SEED_DEMO_ADMIN_PASSWORD: ${SEED_DEMO_ADMIN_PASSWORD:-}
 
   app:
     build:
@@ -119,6 +121,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
       rabbitmq:
         condition: service_healthy
       mock-billers:
@@ -136,7 +140,7 @@ services:
       POSTGRES_PORT: 5432
       DB_CONNECTION_LIMIT: ${DB_CONNECTION_LIMIT:-50}
       PAYLINK_WORKERS_ENABLED: ${PAYLINK_WORKERS_ENABLED:-false}
-      RABBITMQ_ENABLED: ${RABBITMQ_ENABLED:-true}
+      RABBITMQ_ENABLED: ${COMPOSE_RABBITMQ_ENABLED:-true}
       RABBITMQ_USER: ${RABBITMQ_USER:-paylink_mq}
       RABBITMQ_PASS: ${RABBITMQ_PASS:-change_me_mq}
       RABBITMQ_HOST: rabbitmq
@@ -190,7 +194,7 @@ services:
       POSTGRES_PORT: 5432
       DB_CONNECTION_LIMIT: ${WORKER_DB_CONNECTION_LIMIT:-15}
       PAYLINK_WORKERS_ENABLED: "true"
-      RABBITMQ_ENABLED: ${RABBITMQ_ENABLED:-true}
+      RABBITMQ_ENABLED: ${COMPOSE_RABBITMQ_ENABLED:-true}
       RABBITMQ_USER: ${RABBITMQ_USER:-paylink_mq}
       RABBITMQ_PASS: ${RABBITMQ_PASS:-change_me_mq}
       RABBITMQ_HOST: rabbitmq

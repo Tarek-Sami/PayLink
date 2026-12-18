@@ -43,7 +43,9 @@ PayLink is an event-driven modular monolith digital wallet and utility bill paym
 | `HOST_PG_PORT` | Docker Compose | Loopback-only (`127.0.0.1`) PostgreSQL host binding | `5432` |
 | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | Docker Compose | PostgreSQL credentials | `paylink_user`, `change_me`, `paylink_db` |
 | `DATABASE_URL` | Local host only | Prisma PostgreSQL URL pointing to `localhost` for host runs/tests | `postgresql://paylink_user:change_me@localhost:5432/paylink_db?schema=public` |
-| `RABBITMQ_ENABLED`, `RABBITMQ_USER`, `RABBITMQ_PASS` | Local & Docker | Enables AMQP publishing/consuming inside Docker (`true`) or in-process fallback (`false`) | `false` (local), `true` (Compose) |
+| `COMPOSE_RABBITMQ_ENABLED` / `RABBITMQ_ENABLED` | Docker / Local | Docker Compose enables RabbitMQ by default (`COMPOSE_RABBITMQ_ENABLED=true`); host-only runs default to `RABBITMQ_ENABLED=false` (in-process bus) | `true` (Compose), `false` (local host) |
+| `RABBITMQ_USER`, `RABBITMQ_PASS` | Docker Compose | Internal RabbitMQ credentials (`rabbitmq` service) | `paylink_mq`, `change_me_mq` |
+| `SEED_DEMO_ADMIN_PASSWORD` | Optional (`migrator`) | If set (8–72 chars), `prisma/seed.ts` idempotently seeds `demo.admin@paylink.test` (`ADMIN`) with bcrypt hashing | unset by default |
 | `ELECTROCO_API_VERSION` | `ElectroCoAdapter` | Selects mock ElectroCo protocol version (`v1` or signed piaster `v2`) | `v2` |
 
 #### Local Development vs. Docker Compose Connections
@@ -55,18 +57,20 @@ PayLink is an event-driven modular monolith digital wallet and utility bill paym
 
 ## Two-Command Full Stack Startup (Docker Compose)
 
-From a fresh clone:
+From a fresh clone, run **exactly two commands**:
 
 ```bash
 cp .env.example .env
 docker compose up --build -d --wait
 ```
 
-Apply database schema migrations and seed data explicitly when initializing a fresh database (migrations never run automatically during `app` startup):
+What command 2 handles automatically (without running migrations inside the `app` container):
+1. Builds the `production` (`app`, `worker`, `mock-billers`) and `migrator` images.
+2. Starts `postgres`, `rabbitmq` (waiting until AMQP port `5672` accepts connections), and `mock-billers` (`ElectroCo :4001`, `AquaCo :4002`, `TopUpNet :4003`).
+3. Runs the dedicated one-shot `migrator` init container (`prisma migrate deploy` + idempotent `prisma/seed.ts` for payment policies, default fee rule, and biller catalog) and waits for exit code `0`.
+4. Starts `app` (HTTP API on port `3000`, RabbitMQ enabled) and `worker` (Outbox relay + Notifications/Reconciliation consumers) and waits until all health checks report healthy.
 
-```bash
-docker compose --profile ops run --rm migrator sh -c "npx prisma migrate deploy && npx ts-node prisma/seed.ts"
-```
+*(Optional: to also seed the local `demo.admin@paylink.test` `ADMIN` account, set `SEED_DEMO_ADMIN_PASSWORD` in `.env` before running command 2.)*
 
 ### API & Health Endpoints
 - **Readiness / Liveness:** `GET http://localhost:3000/health` (verifies PostgreSQL + RabbitMQ)
@@ -108,8 +112,8 @@ Tests never mutate production/development volumes (`paylink_db` / `paylink_dev`)
 
 ## Troubleshooting
 
-- **`The table public.users does not exist` during startup or tests:** Migrations never run automatically on container boot. Run `docker compose --profile ops run --rm migrator sh -c "npx prisma migrate deploy && npx ts-node prisma/seed.ts"`, or for `paylink_test` set `DATABASE_URL` to `/paylink_test` and run `npx prisma migrate deploy`.
-- **RabbitMQ takes ~30–45s to finish Erlang boot on cold start:** If `app` fails its first healthcheck during cold start, Docker's `restart: unless-stopped` recovers it cleanly; wait for `docker compose ps` to show all services `(healthy)` (`app`, `worker`, `postgres`, `rabbitmq`, `mock-billers`).
+- **`The table public.users does not exist` during host-only tests:** Docker Compose runs `migrator` automatically before `app` starts; for host-only `paylink_test` runs, set `DATABASE_URL` to `/paylink_test` and run `npx prisma migrate deploy && npx ts-node prisma/seed.ts`.
+- **RabbitMQ cold start:** Compose waits on `rabbitmq-diagnostics -q check_port_connectivity` (AMQP port `5672`) before starting `app` and `worker`. Wait for `docker compose up --build -d --wait` to return exit code `0` (`docker compose ps` shows all long-running services `healthy` and `migrator` `Exited (0)`).
 - **Port conflict on `3000` or `5432`:** Override `HOST_API_PORT` / `HOST_PG_PORT` in `.env` (or shell env) without changing internal container ports.
 
 ---
