@@ -103,3 +103,47 @@
 - **Official Target Status:** **Not fully sustained (`88.85 req/s` clean `COMPLETED` / `98.01 req/s` peak vs. `100.00 req/s` for 60s)** on Windows Docker Desktop WSL2.
 - **Measured Remaining Bottleneck:** Application CPU was cut from `669.61%` (saturated) to `~200%` per replica, and mid-load DB connections showed `45` idle / `44` active (`42` waiting simultaneously on **`LWLock: WALWrite` and `IO: WalSync`** across `1.34 GB` block writes). PayLink commits **two durable WAL-synced transactions per payment** (`TX1` hold before biller + `TX2` capture/outbox after biller), so disk `WALWrite`/`WalSync` throughput inside the WSL2 virtual disk limits sustained multi-replica commits slightly below `100 pps`.
 - **Correctness Invariants Verified:** Across all `28,119` `COMPLETED` payments (`1,162` velocity `REJECTED`, `5` requery-resolved `FAILED`) and `11,000` wallets, `min(available_balance) = 940.00`, `min(held_balance) = 0.00`, zero negative balances, and `0` ready/unacknowledged/DLQ messages in RabbitMQ.
+
+---
+
+## 6. NFR-02 Achievement: Controlled PostgreSQL WAL, Outbox & SQL Round-Trip Optimization (`perf/nfr-100pps`)
+
+> **Official Target Status (`NFR-02`):** **PASSED (`104.97 COMPLETED/s` clean zero-drop sustained for `60s`; peak `114.26 COMPLETED/s` vs. `100.00 COMPLETED/s` target)** on Docker Desktop WSL2 (`12` vCPUs, `7.72 GiB` RAM, PostgreSQL 17 with `synchronous_commit=on` strictly preserved, active RabbitMQ workers, and mock billers).
+
+### Pre-Optimization Baseline vs. Controlled Iteration Results
+
+All benchmarks below ran against the isolated `paylink-perf` stack (`2,500` seeded `VERIFIED` funded accounts at `1,000.00 EGP` each in round-robin, unique `Idempotency-Key` per request, `NODE_ENV=production`, `RABBITMQ_ENABLED=true`, `ELECTROCO` v2 HMAC mock biller).
+
+| Iteration & Configuration | Target Rate | Completed Payments (`60s`) | Achieved `COMPLETED/s` | Dropped Iterations | HTTP Errors | Latency (`p50` / `p95` / `p99`) | Outbox Backlog After `t=60s` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **Baseline RMQ 1-Rep** (`1` app, `DB_POOL=25`) | `100 pps` | `3,807` *(3,813 reqs)* | `62.42 req/s` | `2,187` | `0.15%` | `2.23 s` / `6.91 s` / `max 10 s` | Active backlog |
+| **Baseline Clean 2-Rep** (`2` app + LB, `DB_POOL=20`) | `100 pps` | `5,954` | `99.18/s` | `46` | `0.01%` | `61.06 ms` / `1.80 s` / `max 2.36 s` | **`20,971` unpub** (`~10/s` ceiling) |
+| **Priority 1A (`docker-compose.yml` PG WAL buffers/lz4)** | `100 pps` | `6,000` | `99.78/s` | `0` | `0.00%` | `139.82 ms` / `448.52 ms` / `max 667 ms` | `29,985` unpub |
+| **Priority 1B (+ PG `commit_delay=1000`, `commit_siblings=4`)** | `100 pps` | `6,000` | `99.85/s` | `0` | `0.00%` | `54.53 ms` / `227.46 ms` / `max 529.65 ms` | `35,025` unpub |
+| **Priority 2 (Outbox Relay + RabbitMQ + Batched Notifs)** | `100 pps` | `6,001` | `98.99/s` | `0` | `0.00%` | `884.82 ms` / `1.41 s` / `max 1.75 s` | **`0` unpub** (`0` DLQ, live drain!) |
+| **Priority 3 — 1 Replica** (`1` app + LB + worker) | `100 pps` | `6,001` | **`99.98/s`** | `0` | `0.00%` | `22.70 ms` / `112.39 ms` / `max 521.06 ms` | **`0` unpub** (`0/0` RMQ) |
+| **Priority 3 — 2 Replicas** (`2` app + LB + worker) | `100 pps` | `6,001` | `99.86/s` | `0` | `0.00%` | `42.40 ms` / `159.54 ms` / `442.18 ms` | **`0` unpub** (`1/32` midload -> `0`) |
+| **Peak Stress (`2` app + LB + worker)** | `115 pps` | **`6,858`** | **`114.26/s`** | `43` | `0.00%` | `97.56 ms` / `603.67 ms` / `1.89 s` | **`0` unpub** (`0/0` DLQ) |
+| **Final Acceptance (`2` app + LB + worker)** | `105 pps` | **`6,301`** | **`104.97/s`** | **`0`** | **`0.00%`** | **`19.39 ms` / `38.52 ms` / `64.29 ms`** | **`0` unpub** (`0/0` RMQ & DLQ) |
+
+### Controlled Optimizations Applied & Verified Safe
+
+1. **Priority 1 — PostgreSQL WAL & Group-Commit Tuning ([docker-compose.yml](file:///e:/Tarek/Collage/Third%20Year/Advanced%20SW/Assignment/paylink/docker-compose.yml)):**
+   - Added `shared_buffers=512MB`, `effective_cache_size=1536MB`, `wal_buffers=32MB`, `wal_compression=lz4`, `max_wal_size=4GB`, `min_wal_size=512MB`, `checkpoint_timeout=15min`, `checkpoint_completion_target=0.9`, `commit_delay=1000`, `commit_siblings=4`, `track_wal_io_timing=on` while **strictly preserving `synchronous_commit=on`**.
+   - **Impact:** Eliminated `wal_buffers_full` stalls and dropped `100 pps` `p95` latency by **87.4%** (`1.80 s` -> `227.46 ms`) and `wal_sync_time` per 6k payments by ~48.7% (`37.3 s` -> `19.1 s`).
+2. **Priority 2 — Bounded Concurrent Outbox Relay, Confirm Batching & Batched Notification Consumer ([outbox-relay.service.ts](file:///e:/Tarek/Collage/Third%20Year/Advanced%20SW/Assignment/paylink/src/modules/messaging/outbox-relay.service.ts), [rabbitmq-broker.service.ts](file:///e:/Tarek/Collage/Third%20Year/Advanced%20SW/Assignment/paylink/src/modules/messaging/rabbitmq-broker.service.ts), [idempotent-consumer.service.ts](file:///e:/Tarek/Collage/Third%20Year/Advanced%20SW/Assignment/paylink/src/modules/messaging/idempotent-consumer.service.ts), [notifications.service.ts](file:///e:/Tarek/Collage/Third%20Year/Advanced%20SW/Assignment/paylink/src/modules/notifications/notifications.service.ts)):**
+   - Replaced `5s`/50-row Outbox polling (`10/s` ceiling) with `250 ms` `@Interval` back-to-back batching (`200` rows, up to `10` batches/tick), `FOR UPDATE SKIP LOCKED` safe multi-worker claiming, `publishBatch` (chunks of `32` per RabbitMQ publisher-confirm round-trip with per-item fallback on error), and resilient `updateMany` recovery on DB failure.
+   - Reduced per-event `NotificationsService` DB queries from `12` to `4` via `consumedEvent.createMany({ skipDuplicates: true })`, `notification.createManyAndReturn`, concurrent provider delivery, and a single batched `notification.updateMany` (`SENT`).
+   - **Impact:** Eliminated the `35,025`-event Outbox backlog (`~400` events/sec live worker consumption), lowered mid-load `worker-1` CPU from `681.50%` to `197.01%`, and maintained `0` unpublished Outbox events and `0` queued RabbitMQ messages throughout sustained `105 pps` load.
+3. **Priority 3 — Single-Statement Atomic Payment SQL Fusion ([payment-orchestration.service.ts](file:///e:/Tarek/Collage/Third%20Year/Advanced%20SW/Assignment/paylink/src/modules/payments/payment-orchestration.service.ts), [fraud-handler.ts](file:///e:/Tarek/Collage/Third%20Year/Advanced%20SW/Assignment/paylink/src/modules/fraud/handlers/fraud-handler.ts)):**
+   - Combined `AccountBlockedHandler` + `VelocityCheckHandler` + `PaymentLimitsHandler` read paths into one indexed `CROSS JOIN LATERAL` query (`2` -> `1` RTT).
+   - Replaced interactive TX1 (`BEGIN` + `payment.create` + `holdFundsAtomicForUser` + `payment.update` + `COMMIT`) and TX2 (`BEGIN` + `FOR UPDATE` + `captureHoldAtomic` + `payment.update` + `outboxEvent.create` + `COMMIT`) for standard non-agent, non-inquiry `COMPLETED` payments with single-statement atomic PostgreSQL CTEs (`preparePaymentWithHoldSingleSql`, `finalizeCompletedPaymentSingleSql`), plus `P2010`/`23505` idempotency detection. Strictly preserved `PaymentStateMachine.transition(...)` checks, wallet `FOR UPDATE` row locking, dual `LedgerEntry` rows, `PaymentHold`, `AuditLog`, and `OutboxEvent`.
+   - **Impact:** Reduced total DB round-trips per completed payment from `14` -> `4`, cut mid-load `idle in transaction` sessions from `47` -> `0`, lifted `1`-replica capacity from `62.42 req/s` (`p95 = 6.91 s`, `786%` CPU) to **`99.98 COMPLETED/s` (`p95 = 112.39 ms`, `132.72%` CPU)**, and delivered **`104.97 COMPLETED/s`** cleanly on `2` replicas (`app-1 48.25%`, `app-2 46.18%`, `postgres 99.85%`).
+
+### Final Acceptance Financial & Queue Invariant Verification (`accept-2rep-105pps`)
+
+Executed on `paylink-perf` PostgreSQL & RabbitMQ immediately after the `60s` acceptance run (`preMaxId = 67717`, `PRE_WALLET_SUM = 1687396.00`, `POST_WALLET_SUM = 1611784.00`):
+- `NEW_PAYMENTS = 6301` (`COMPLETED = 6301`, `0` failed/rejected/unknown), `BAD_COMPLETIONS = 0`
+- `NEG_WALLETS = 0`, `DUP_HOLDS = 0`, `DUP_IDEM = 0`, `DUP_LEDGER = 0`, `ORPHAN_HOLDS = 0`, `HELD_MISMATCH = 0.00`
+- `PRE_WALLET_SUM - POST_WALLET_SUM = 75612.00 == NEW_COMPLETED_TOTAL (75612.00) == NEW_CAPTURE_SUM (75612.00)`
+- `OUTBOX_UNPUB_NOW = 0`, `OUTBOX_MAX_RETRY = 0`, RabbitMQ `paylink.notifications.queue = 0 / 0`, `paylink.reconciliation.queue = 0 / 0`, DLQs = `0 / 0`, `deadlocks = 0`.

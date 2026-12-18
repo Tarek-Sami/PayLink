@@ -3,6 +3,7 @@ name: CI/CD
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 jobs:
   build-lint-test:
@@ -109,43 +110,83 @@ jobs:
           path: coverage/
 
   deploy-local:
-    name: Local Compose Deployment & Health Checks (main)
+    name: Ephemeral Compose Deployment & Health Checks
     needs: build-lint-test
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-    runs-on: self-hosted
+    if: (github.ref == 'refs/heads/main' && github.event_name == 'push') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+
+    env:
+      COMPOSE_PROJECT_NAME: paylink-ci-deploy
+      PAYLINK_IMAGE: paylink-app:ci-deploy
+      PAYLINK_MIGRATOR_IMAGE: paylink-migrator:ci-deploy
+      NODE_ENV: production
+      HOST_API_PORT: "3000"
+      HOST_PG_PORT: "5432"
+      JWT_SECRET: ci-ephemeral-jwt-secret-not-for-prod
+      POSTGRES_USER: paylink_user
+      POSTGRES_PASSWORD: ci_ephemeral_pg_password
+      POSTGRES_DB: paylink_ci_deploy
+      DB_CONNECTION_LIMIT: "20"
+      WORKER_DB_CONNECTION_LIMIT: "15"
+      RABBITMQ_ENABLED: "true"
+      RABBITMQ_USER: paylink_mq
+      RABBITMQ_PASS: ci_ephemeral_mq_password
+      RABBITMQ_PREFETCH: "20"
+      BILLER_TIMEOUT_MS: "10000"
+      ELECTROCO_API_VERSION: v2
+      ELECTROCO_V2_SECRET: ci_ephemeral_electroco_secret
+      TOPUPNET_CALLBACK_SECRET: ci_ephemeral_topupnet_secret
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Preserve rollback image tag
+      - name: Preserve rollback image tag (if cached)
         run: |
-          if docker image inspect paylink-app:local >/dev/null 2>&1; then
-            docker tag paylink-app:local paylink-app:rollback || true
+          if docker image inspect "$PAYLINK_IMAGE" >/dev/null 2>&1; then
+            docker tag "$PAYLINK_IMAGE" paylink-app:rollback || true
           fi
 
-      - name: Build images and apply explicit database migrations
+      - name: Validate Compose config, build images, and apply database migrations
         run: |
-          docker compose build
+          docker compose config --quiet
+          docker compose --profile ops build
           docker compose --profile ops run --rm migrator
 
       - name: Start full stack with health checks
-        run: docker compose up -d --wait
+        run: |
+          set -eu
+          docker compose up -d --wait postgres rabbitmq mock-billers
+          for i in $(seq 1 30); do
+            if docker compose exec -T rabbitmq rabbitmq-diagnostics -q check_port_connectivity >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          docker compose exec -T rabbitmq rabbitmq-diagnostics -q check_port_connectivity
+          docker compose up -d --wait
 
-      - name: Verify API, PostgreSQL, RabbitMQ, and Mock Biller health (with rollback on failure)
+      - name: Verify API, Worker, PostgreSQL, RabbitMQ, and Mock Biller health (with rollback on failure)
         run: |
           set -eu
           verify() {
-            curl -sf http://127.0.0.1:${HOST_API_PORT:-3000}/health >/dev/null
+            curl -sf "http://127.0.0.1:${HOST_API_PORT:-3000}/health" >/dev/null
+            docker compose exec -T worker node -e "fetch('http://127.0.0.1:3000/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
             docker compose exec -T postgres pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"
             docker compose exec -T rabbitmq rabbitmq-diagnostics -q ping
-            docker compose exec -T mock-billers node -e "Promise.all(['http://127.0.0.1:4001/health','http://127.0.0.1:4002/health','http://127.0.0.1:4003/health'].map(u=>fetch(u).then(r=>r.ok?0:1))).then(c=>process.exit(c.some(Boolean)?1:0))"
+            docker compose exec -T mock-billers node -e "Promise.all(['http://127.0.0.1:4001/health','http://127.0.0.1:4002/health','http://127.0.0.1:4003/health'].map((u)=>fetch(u).then((r)=>r.ok?0:1))).then((c)=>process.exit(c.some(Boolean)?1:0)).catch(()=>process.exit(1))"
           }
           if ! verify; then
-            echo "Deployment health verification failed; executing image rollback..."
+            echo "Deployment health verification failed; attempting image rollback..."
             if docker image inspect paylink-app:rollback >/dev/null 2>&1; then
-              docker tag paylink-app:rollback paylink-app:local
-              PAYLINK_IMAGE=paylink-app:rollback docker compose up -d --no-build --wait app mock-billers
+              docker tag paylink-app:rollback "$PAYLINK_IMAGE"
+              PAYLINK_IMAGE=paylink-app:rollback docker compose up -d --no-build --wait app worker mock-billers
+            else
+              echo "No cached rollback image exists on this ephemeral runner."
             fi
             exit 1
           fi
+
+      - name: Tear down ephemeral CI deployment stack
+        if: always()
+        run: docker compose down -v --remove-orphans

@@ -85,19 +85,25 @@ export class NotificationsService implements OnModuleDestroy {
       NOTIFICATION_CONSUMER_NAME,
       event,
       async (tx) => {
-        const user = await tx.user.findUnique({ where: { id: userId } });
+        const user = await tx.user.findUnique({
+          where: { id: userId },
+          select: { id: true, email: true, phone: true },
+        });
         if (!user) {
-          return [];
+          return { rows: [] as Notification[], supportsBatch: false };
         }
 
-        const created: Notification[] = [];
-        for (const msg of rendered) {
+        const now = new Date();
+        const supportsBatch =
+          typeof tx.notification.createManyAndReturn === 'function';
+        const leaseUntil = new Date(now.getTime() + 30_000);
+        const rowsToCreate = rendered.flatMap((msg) => {
           const recipient = this.resolveRecipient(msg.channel, user);
           if (!recipient) {
-            continue;
+            return [];
           }
-          const row = await tx.notification.create({
-            data: {
+          return [
+            {
               eventId: event.eventId,
               paymentId,
               userId,
@@ -106,12 +112,28 @@ export class NotificationsService implements OnModuleDestroy {
               recipient,
               body: msg.body,
               status: NotificationStatus.PENDING,
-              nextRetryAt: new Date(),
+              nextRetryAt: supportsBatch ? leaseUntil : now,
             },
+          ];
+        });
+
+        if (rowsToCreate.length === 0) {
+          return { rows: [] as Notification[], supportsBatch };
+        }
+
+        if (supportsBatch) {
+          const rows = await tx.notification.createManyAndReturn({
+            data: rowsToCreate,
           });
+          return { rows, supportsBatch: true };
+        }
+
+        const created: Notification[] = [];
+        for (const rowData of rowsToCreate) {
+          const row = await tx.notification.create({ data: rowData });
           created.push(row);
         }
-        return created;
+        return { rows: created, supportsBatch: false };
       },
     );
 
@@ -119,10 +141,17 @@ export class NotificationsService implements OnModuleDestroy {
       return { duplicate: true, dispatched: 0 };
     }
 
-    createdNotifications.push(...(outcome.result ?? []));
+    const batch = outcome.result ?? { rows: [], supportsBatch: false };
+    createdNotifications.push(...batch.rows);
 
-    for (const notification of createdNotifications) {
-      await this.attemptSend(notification);
+    if (batch.supportsBatch) {
+      await this.attemptSendBatch(createdNotifications);
+    } else {
+      await Promise.all(
+        createdNotifications.map((notification) =>
+          this.attemptSend(notification),
+        ),
+      );
     }
 
     return {
@@ -223,56 +252,116 @@ export class NotificationsService implements OnModuleDestroy {
         },
       });
     } catch (error: unknown) {
-      const errMsg =
-        error instanceof Error
-          ? error.message
-          : error &&
-              typeof error === 'object' &&
-              'message' in error &&
-              typeof (error as { message: unknown }).message === 'string'
-            ? (error as { message: string }).message
-            : 'Notification delivery failed';
-      const nextRetryCount = notification.retryCount + 1;
-      const exhausted = nextRetryCount >= MAX_NOTIFICATION_RETRIES;
-      const backoffMs =
-        NOTIFICATION_RETRY_BACKOFF_MS[
-          Math.min(nextRetryCount - 1, NOTIFICATION_RETRY_BACKOFF_MS.length - 1)
-        ];
+      return this.recordDeliveryFailure(notification, error, now);
+    }
+  }
 
-      const updated = await this.prisma.notification.update({
-        where: { id: notification.id },
+  /**
+   * Sends freshly created notifications owned exclusively by the idempotent consumer,
+   * collapsing 3x lease+update round-trips into one batched updateMany on PostgreSQL.
+   */
+  private async attemptSendBatch(
+    notifications: Notification[],
+    now: Date = new Date(),
+  ): Promise<void> {
+    if (notifications.length === 0) {
+      return;
+    }
+
+    const results = await Promise.allSettled(
+      notifications.map((notification) =>
+        this.getProvider(notification.channel).send({
+          notificationId: notification.id,
+          channel: notification.channel,
+          recipient: notification.recipient,
+          templateKey: notification.templateKey,
+          body: notification.body,
+        }),
+      ),
+    );
+
+    const sentIds: bigint[] = [];
+    const failed: Array<{ notification: Notification; reason: unknown }> = [];
+    results.forEach((outcome, index) => {
+      const notification = notifications[index];
+      if (outcome.status === 'fulfilled') {
+        sentIds.push(notification.id);
+      } else {
+        failed.push({ notification, reason: outcome.reason });
+      }
+    });
+
+    if (sentIds.length > 0) {
+      await this.prisma.notification.updateMany({
+        where: { id: { in: sentIds } },
         data: {
-          status: exhausted
-            ? NotificationStatus.UNDELIVERED
-            : NotificationStatus.RETRYING,
-          retryCount: nextRetryCount,
-          nextRetryAt: exhausted
-            ? null
-            : new Date(now.getTime() + backoffMs),
-          lastError: errMsg.slice(0, 500),
+          status: NotificationStatus.SENT,
+          sentAt: now,
+          nextRetryAt: null,
+          lastError: null,
         },
       });
-
-      if (exhausted) {
-        await this.auditService.record({
-          actorUserId: notification.userId,
-          action: 'NOTIFICATION_UNDELIVERED',
-          entityType: 'NOTIFICATION',
-          entityReference: notification.id.toString(),
-          reason: `Exhausted ${MAX_NOTIFICATION_RETRIES} retries: ${errMsg}`,
-          metadata: {
-            channel: notification.channel,
-            templateKey: notification.templateKey,
-          },
-        });
-      } else {
-        this.logger.warn(
-          `Notification #${notification.id.toString()} (${notification.channel}) failed attempt ${nextRetryCount}: ${errMsg}`,
-        );
-      }
-
-      return updated;
     }
+
+    for (const item of failed) {
+      await this.recordDeliveryFailure(item.notification, item.reason, now);
+    }
+  }
+
+  private async recordDeliveryFailure(
+    notification: Notification,
+    error: unknown,
+    now: Date,
+  ): Promise<Notification> {
+    const errMsg =
+      error instanceof Error
+        ? error.message
+        : error &&
+            typeof error === 'object' &&
+            'message' in error &&
+            typeof (error as { message: unknown }).message === 'string'
+          ? (error as { message: string }).message
+          : 'Notification delivery failed';
+    const nextRetryCount = notification.retryCount + 1;
+    const exhausted = nextRetryCount >= MAX_NOTIFICATION_RETRIES;
+    const backoffMs =
+      NOTIFICATION_RETRY_BACKOFF_MS[
+        Math.min(nextRetryCount - 1, NOTIFICATION_RETRY_BACKOFF_MS.length - 1)
+      ];
+
+    const updated = await this.prisma.notification.update({
+      where: { id: notification.id },
+      data: {
+        status: exhausted
+          ? NotificationStatus.UNDELIVERED
+          : NotificationStatus.RETRYING,
+        retryCount: nextRetryCount,
+        nextRetryAt: exhausted
+          ? null
+          : new Date(now.getTime() + backoffMs),
+        lastError: errMsg.slice(0, 500),
+      },
+    });
+
+    if (exhausted) {
+      await this.auditService.record({
+        actorUserId: notification.userId,
+        action: 'NOTIFICATION_UNDELIVERED',
+        entityType: 'NOTIFICATION',
+        entityReference: notification.id.toString(),
+        reason: `Exhausted ${MAX_NOTIFICATION_RETRIES} retries: ${errMsg}`,
+        metadata: {
+          channel: notification.channel,
+          templateKey: notification.templateKey,
+        },
+      });
+    } else {
+      this.logger.warn(
+        `Notification #${notification.id.toString()} (${notification.channel}) failed attempt ${nextRetryCount}: ${errMsg}`,
+      );
+    }
+
+    return updated;
   }
 
   async manualRetry(notificationId: bigint, actorUserId: bigint) {

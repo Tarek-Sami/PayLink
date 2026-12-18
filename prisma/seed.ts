@@ -1,15 +1,72 @@
 import 'dotenv/config';
+import * as bcrypt from 'bcryptjs';
 import {
+  AccountStatus,
   BillerProtocol,
   CatalogStatus,
   FeeType,
   Prisma,
   PrismaClient,
   RuleScope,
+  UserRole,
   VerificationLevel,
+  WalletStatus,
 } from '../generated/prisma';
 
 const prisma = new PrismaClient();
+const DEMO_ADMIN_EMAIL = 'demo.admin@paylink.test';
+const DEMO_ADMIN_PHONE = '01090009999';
+const DEMO_ADMIN_FULL_NAME = 'PayLink Demo Admin';
+const DEMO_ADMIN_BCRYPT_ROUNDS = 10;
+
+export async function seedDemoAdmin(
+  client: PrismaClient,
+  plainPassword: string | undefined = process.env.SEED_DEMO_ADMIN_PASSWORD,
+): Promise<void> {
+  const trimmed = plainPassword?.trim();
+  if (!trimmed) {
+    return;
+  }
+  if (trimmed.length < 8 || trimmed.length > 72) {
+    throw new Error(
+      'SEED_DEMO_ADMIN_PASSWORD must be between 8 and 72 characters long',
+    );
+  }
+
+  const passwordHash = await bcrypt.hash(trimmed, DEMO_ADMIN_BCRYPT_ROUNDS);
+
+  await client.$transaction(async (tx) => {
+    const adminUser = await tx.user.upsert({
+      where: { email: DEMO_ADMIN_EMAIL },
+      update: {
+        fullName: DEMO_ADMIN_FULL_NAME,
+        passwordHash,
+        role: UserRole.ADMIN,
+        verificationLevel: VerificationLevel.VERIFIED,
+        accountStatus: AccountStatus.ACTIVE,
+      },
+      create: {
+        fullName: DEMO_ADMIN_FULL_NAME,
+        email: DEMO_ADMIN_EMAIL,
+        phone: DEMO_ADMIN_PHONE,
+        passwordHash,
+        role: UserRole.ADMIN,
+        verificationLevel: VerificationLevel.VERIFIED,
+        accountStatus: AccountStatus.ACTIVE,
+      },
+    });
+
+    await tx.wallet.upsert({
+      where: { userId: adminUser.id },
+      update: {},
+      create: {
+        userId: adminUser.id,
+        currency: 'EGP',
+        status: WalletStatus.ACTIVE,
+      },
+    });
+  });
+}
 
 export async function seedDatabase(client: PrismaClient = prisma): Promise<void> {
   // 1. Payment Policies (required before User registration FK)
@@ -191,6 +248,8 @@ export async function seedDatabase(client: PrismaClient = prisma): Promise<void>
       validationRule: '^01[0125][0-9]{8}$',
     },
   });
+
+  await seedDemoAdmin(client);
 }
 
 const isDirectExecution =

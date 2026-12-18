@@ -65,7 +65,7 @@ export class RabbitMqBrokerService
 
   private get prefetchCount(): number {
     const parsed = Number(this.config.get<string>('RABBITMQ_PREFETCH'));
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : 10;
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 32;
   }
 
   async onModuleInit(): Promise<void> {
@@ -214,6 +214,46 @@ export class RabbitMqBrokerService
       messageId: event.eventId,
       type: event.eventType,
     });
+    await ch.waitForConfirms();
+  }
+
+  /**
+   * Publishes a chunk of events on the shared confirm channel and waits once for
+   * broker publisher confirmation across the chunk.
+   */
+  async publishBatch(
+    items: ReadonlyArray<{ routingKey: string; event: PayLinkDomainEvent }>,
+  ): Promise<void> {
+    if (items.length === 0) {
+      return;
+    }
+    if (!this.enabled) {
+      for (const item of items) {
+        const targetQueues = this.resolveQueuesForRoutingKey(item.routingKey);
+        for (const queue of targetQueues) {
+          await this.dispatchInProcess(queue, item.event);
+        }
+      }
+      return;
+    }
+
+    if (!this.channel) {
+      await this.connectAndSetupTopology();
+    }
+    const ch = this.channel;
+    if (!ch) {
+      throw new Error('RabbitMQ channel unavailable');
+    }
+
+    for (const item of items) {
+      const body = Buffer.from(JSON.stringify(item.event), 'utf8');
+      ch.publish(PAYLINK_EVENTS_EXCHANGE, item.routingKey, body, {
+        persistent: true,
+        contentType: 'application/json',
+        messageId: item.event.eventId,
+        type: item.event.eventType,
+      });
+    }
     await ch.waitForConfirms();
   }
 

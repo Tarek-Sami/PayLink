@@ -2,7 +2,9 @@ import {
   AccountStatus,
   PaymentPolicy,
   PaymentStatus,
+  Prisma,
   User,
+  VerificationLevel,
 } from '../../../../generated/prisma';
 import { AuditService } from '../../../common/audit/audit.service';
 import { Money } from '../../../common/money/money';
@@ -13,7 +15,24 @@ export interface FraudCheckContext {
   amount: Money;
   now: Date;
   user?: User & { policy: PaymentPolicy };
+  recentAttempts?: number;
   spentToday?: Money;
+}
+
+interface PreloadedFraudRow {
+  id: bigint;
+  accountStatus: AccountStatus;
+  blockedUntil: Date | null;
+  blockReason: string | null;
+  verificationLevel: VerificationLevel;
+  dailyLimit: Prisma.Decimal;
+  minPayment: Prisma.Decimal;
+  maxPayment: Prisma.Decimal;
+  velocityLimit: number;
+  velocityWindowSec: number;
+  blockDurationSec: number;
+  recentAttempts: bigint;
+  spentToday: string;
 }
 
 export interface FraudCheckResult {
@@ -57,12 +76,80 @@ export class AccountBlockedHandler extends BaseFraudHandler {
   }
 
   protected async check(context: FraudCheckContext): Promise<FraudCheckResult> {
-    const user =
-      context.user ??
-      (await this.prisma.user.findUnique({
-        where: { id: context.userId },
-        include: { policy: true },
-      }));
+    let user = context.user;
+    if (!user && typeof (this.prisma as { $queryRaw?: unknown }).$queryRaw === 'function') {
+      const startOfDay = new Date(context.now);
+      startOfDay.setUTCHours(0, 0, 0, 0);
+
+      const rows = await this.prisma.$queryRaw<PreloadedFraudRow[]>`
+        SELECT
+          u.id,
+          u.account_status AS "accountStatus",
+          u.blocked_until AS "blockedUntil",
+          u.block_reason AS "blockReason",
+          u.verification_level AS "verificationLevel",
+          pp.daily_limit AS "dailyLimit",
+          pp.min_payment AS "minPayment",
+          pp.max_payment AS "maxPayment",
+          pp.velocity_limit AS "velocityLimit",
+          pp.velocity_window_sec AS "velocityWindowSec",
+          pp.block_duration_sec AS "blockDurationSec",
+          agg."recentAttempts",
+          agg."spentToday"
+        FROM users u
+        JOIN payment_policies pp ON pp.verification_level = u.verification_level
+        CROSS JOIN LATERAL (
+          SELECT
+            COUNT(p.id) FILTER (
+              WHERE p.created_at >= (${context.now}::timestamp - (pp.velocity_window_sec * INTERVAL '1 second'))
+            ) AS "recentAttempts",
+            COALESCE(
+              SUM(p.amount) FILTER (
+                WHERE p.created_at >= ${startOfDay}::timestamp
+                  AND p.status IN ('INITIATED', 'FUNDS_HELD', 'SENT_TO_BILLER', 'UNKNOWN', 'COMPLETED')
+              ),
+              0
+            )::text AS "spentToday"
+          FROM payments p
+          WHERE p.user_id = u.id
+            AND p.created_at >= LEAST(
+              ${startOfDay}::timestamp,
+              ${context.now}::timestamp - (pp.velocity_window_sec * INTERVAL '1 second')
+            )
+        ) agg
+        WHERE u.id = ${context.userId}
+      `;
+
+      const row = rows[0];
+      if (row) {
+        user = {
+          id: row.id,
+          accountStatus: row.accountStatus,
+          blockedUntil: row.blockedUntil,
+          blockReason: row.blockReason,
+          verificationLevel: row.verificationLevel,
+          policy: {
+            verificationLevel: row.verificationLevel,
+            dailyLimit: row.dailyLimit,
+            minPayment: row.minPayment,
+            maxPayment: row.maxPayment,
+            velocityLimit: row.velocityLimit,
+            velocityWindowSec: row.velocityWindowSec,
+            blockDurationSec: row.blockDurationSec,
+          },
+        } as unknown as User & { policy: PaymentPolicy };
+        context.recentAttempts = Number(row.recentAttempts ?? 0n);
+        context.spentToday = Money.of(row.spentToday ?? '0.00');
+      }
+    }
+
+    if (!user) {
+      user =
+        (await this.prisma.user.findUnique({
+          where: { id: context.userId },
+          include: { policy: true },
+        })) ?? undefined;
+    }
 
     if (!user) {
       return {
@@ -116,7 +203,9 @@ export class VelocityCheckHandler extends BaseFraudHandler {
     startOfDay.setUTCHours(0, 0, 0, 0);
 
     let recentAttempts: number;
-    if (typeof this.prisma.$queryRaw === 'function') {
+    if (context.recentAttempts !== undefined) {
+      recentAttempts = context.recentAttempts;
+    } else if (typeof this.prisma.$queryRaw === 'function') {
       const lowerBound =
         windowStart.getTime() < startOfDay.getTime() ? windowStart : startOfDay;
       const rows = await this.prisma.$queryRaw<
