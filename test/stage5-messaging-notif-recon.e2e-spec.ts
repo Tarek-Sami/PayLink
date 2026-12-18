@@ -277,27 +277,51 @@ describe('Stage 5 Outbox, Notifications & Reconciliation (e2e)', () => {
       })
       .expect(201);
 
-    const body = uploadRes.body as {
+    const initialBody = uploadRes.body as {
+      settlementId: string;
+      outboxEventId: string;
       fileStatus: string;
-      reports: Array<{ id: string; reportStatus: string; unmatchedCount: number }>;
-      discrepancies: Array<{
-        paymentReference: string;
-        matchStatus: string;
-      }>;
     };
-    expect(body.fileStatus).toBe('PROCESSED');
-    expect(body.reports[0].reportStatus).toBe('DISCREPANCY_FOUND');
+    expect(['UPLOADED', 'PROCESSED']).toContain(initialBody.fileStatus);
+
+    // Reconciliation runs asynchronously via OutboxRelayService (@Interval + SKIP LOCKED)
+    // and ReconciliationConsumer (in-process or RabbitMQ), so poll with a strict bound
+    // until the settlement file leaves UPLOADED rather than assuming synchronous completion.
+    const pollTimeoutMs = 10_000;
+    const pollIntervalMs = 50;
+    const deadline = Date.now() + pollTimeoutMs;
+    let settledFile = await prisma.settlementFile.findUnique({
+      where: { id: BigInt(initialBody.settlementId) },
+      include: { reports: true, records: true },
+    });
+    while (settledFile?.fileStatus === 'UPLOADED' && Date.now() < deadline) {
+      await new Promise<void>((resolve) => setTimeout(resolve, pollIntervalMs));
+      settledFile = await prisma.settlementFile.findUnique({
+        where: { id: BigInt(initialBody.settlementId) },
+        include: { reports: true, records: true },
+      });
+    }
+
+    expect(settledFile).not.toBeNull();
+    expect(settledFile!.fileStatus).toBe('PROCESSED');
+    expect(settledFile!.reports).toHaveLength(1);
+    expect(settledFile!.reports[0].reportStatus).toBe('DISCREPANCY_FOUND');
     expect(
-      body.discrepancies.some(
+      settledFile!.records.some(
         (d) =>
           d.paymentReference === failedPayment.referenceNo &&
           d.matchStatus === 'STATUS_MISMATCH',
       ),
     ).toBe(true);
 
+    const outboxEvent = await prisma.outboxEvent.findUnique({
+      where: { eventId: initialBody.outboxEventId },
+    });
+    expect(outboxEvent?.publishedAt).not.toBeNull();
+
     // Fetch report details and discrepancies API
     const reportDetail = await request(app.getHttpServer())
-      .get(`/api/v1/reconciliation/reports/${body.reports[0].id}`)
+      .get(`/api/v1/reconciliation/reports/${settledFile!.reports[0].id.toString()}`)
       .set('Authorization', `Bearer ${support.token}`)
       .expect(200);
     expect((reportDetail.body as { reportStatus: string }).reportStatus).toBe(
