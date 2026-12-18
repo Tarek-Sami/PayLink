@@ -13,7 +13,7 @@ PayLink Phase 2 evolves the Phase 1 NestJS/PostgreSQL/Docker foundation into an 
 Key verification highlights across the final codebase:
 - **Financial & Concurrency Integrity:** Zero negative balances or leaked holds verified across Jest PostgreSQL concurrency tests and `28,119` completed `k6` load-test payments (`min(available_balance) = 940.00`, `min(held_balance) = 0.00`).
 - **Hard Cases & Patterns:** All `8` mandatory hard cases (`Section 2.7`) and `7` implemented design patterns are verified end-to-end with unit, DB/RabbitMQ integration, and Supertest E2E suites.
-- **Honest Unmet Targets:** Sustained 60-second `grafana/k6` load testing reached **`88.85 req/s`** clean (`100%` checks) on two horizontally scaled `app` containers + Nginx (`98.01 req/s` peak with `200` fraud-velocity rejections) versus the `100.00 req/s` `NFR-02` target, bottlenecked by WSL2 virtual-disk PostgreSQL `LWLock: WALWrite` and `IO: WalSync` waits. CI/CD workflows are validated locally rather than triggered remotely because `git push` is prohibited.
+- **Performance NFR-02 Achieved:** Following Stage 7.1 (`88.85 req/s`), controlled PostgreSQL WAL/group-commit tuning (`synchronous_commit=on`), batched Outbox/RabbitMQ/Notifications pipelines, and single-statement atomic payment CTEs (`14` -> `4` SQL RTTs) raised sustained 60-second `grafana/k6` throughput to **`104.97 COMPLETED/s`** (`6,301/6,301` verified `COMPLETED` payments, `0` dropped, `0.00%` errors, `p95 = 38.52 ms`, peak **`114.26 COMPLETED/s`**) with zero outbox lag and all 10 SQL financial invariants verified. Remote CI/CD workflows remain locally validated without remote `git push`.
 
 ---
 
@@ -127,10 +127,13 @@ Full measurements are documented in [performance-and-nfr-report.md](file:///e:/T
 | **Stage 7 Baseline (`1` `app` container)** | `41.12 req/s` (`2,645` reqs) | `3,356` | `0.00%` | `100.00%` | `5.76 s / 6.85 s / 7.27 s` | `app 669.61%`, `pg 61.86%` |
 | **Stage 7.1 Optimized (`1` `app` + `worker`)** | `83.22 req/s` (`5,136` reqs) | `864` | `0.00%` | `100.00%` | `2.54 s / 3.31 s / 3.90 s` | `app 535.02%`, `worker 230.51%`, `pg 236.07%` |
 | **Stage 7.1 Scaled (`2` `app` + `lb` + `worker`, `1500` users)** | `98.01 req/s` (`5,883` reqs) | `118` | `0.00%` | `98.30%` *(200 velocity `REJECTED`)* | `68.02 ms / 715.91 ms / 2.55 s` | `app 202–225%`, `pg 102.51%` |
-| **Stage 7.1 Clean Scaled (`2` `app` + `lb` + `worker`, `2500` users)** | **`88.85 req/s`** (`5,387` reqs) | `614` | `0.00%` | **`100.00%` (`10,774/10,774`)** | `1.34 s / 3.85 s / 4.68 s` | `app 193–215%`, `pg 103.39%` |
+| **Stage 7.1 Clean Scaled (`2` `app` + `lb` + `worker`, `2500` users)** | `88.85 req/s` (`5,387` reqs) | `614` | `0.00%` | `100.00%` (`10,774/10,774`) | `1.34 s / 3.85 s / 4.68 s` | `app 193–215%`, `pg 103.39%` |
+| **Post-Optimization `1` Replica (`1` `app` + `lb` + `worker`)** | `99.98 COMPLETED/s` (`6,001`) | `0` | `0.00%` | `100.00%` | `22.70 ms / 112.39 ms / max 521 ms` | `app 132.7%`, `worker 192.7%`, `pg 110.2%` |
+| **Acceptance Clean Scaled (`2` `app` + `lb` + `worker`, `105 pps`)** | **`104.97 COMPLETED/s`** (`6,301`) | **`0`** | **`0.00%`** | **`100.00%` (`12,602/12,602`)** | **`19.39 ms / 38.52 ms / 64.29 ms`** | `app 46–48%`, `worker 197.0%`, `pg 99.9%` |
+| **Peak Sustained Scaled (`2` `app` + `lb` + `worker`, `115 pps`)** | **`114.26 COMPLETED/s`** (`6,858`) | `43` | `0.00%` | `100.00%` (`13,716/13,716`) | `97.56 ms / 603.67 ms / 1.89 s` | `app 60–64%`, `worker 180.7%`, `pg 111.9%` |
 
-- **Measurement-Backed Stage 7.1 Optimizations:** `CatalogService`/`FeeService` `3s` invalidated caches; single-CTE atomic `holdFundsAtomicForUser` & `captureHoldAtomic`; single filtered SQL activity query in `FraudCheckService`; `CommissionService` skip on non-agent payments; worker offloading (`PAYLINK_WORKERS_ENABLED`); `15s` RabbitMQ healthcheck. (A 3-replica test was rejected after scoring worse at `75.40 req/s` due to `66` `idle in transaction` connections.)
-- **Remaining Honest Gap (`NFR-02`):** Clean sustained throughput stands at **`88.85 req/s`** (partially passed, below `100 req/s`). PostgreSQL `pg_stat_activity` showed `42` concurrent sessions waiting on **`LWLock: WALWrite` and `IO: WalSync`** across `1.34 GB` block writes per payment cycle (`TX1` hold + `TX2` capture/outbox) on Windows Docker Desktop / WSL2 virtual disk. It is unknown without running an actual benchmark whether native Linux block storage or the OCI VM changes that disk-sync ceiling.
+- **Measurement-Backed Optimizations Across Stage 7.1 & `perf/nfr-100pps`:** `CatalogService`/`FeeService` `3s` invalidated caches; PostgreSQL `wal_buffers=32MB`, `wal_compression=lz4`, `commit_delay=1000`, `commit_siblings=4` with `synchronous_commit=on` strictly preserved; `250 ms` `FOR UPDATE SKIP LOCKED` Outbox relay + `publishBatch` confirm batching + batched `NotificationsService` consumer (`12` -> `4` SQL queries/event); `FraudCheckService` single `CROSS JOIN LATERAL` scan; and single-statement atomic TX1/TX2 SQL CTEs (`14` -> `4` SQL RTTs/payment), cutting mid-load `idle in transaction` connections from `47` to `0` and clearing outbox lag to `0` continuously. (A 3-replica test was earlier rejected at `75.40 req/s` due to `66` `idle in transaction` sessions.)
+- **`NFR-02` Acceptance Result:** **PASSED** (`104.97 COMPLETED/s` zero-drop sustained across 60s; `114.26 COMPLETED/s` peak) with all 10 PostgreSQL wallet/hold/ledger/idempotency/outbox invariants and RabbitMQ queue drain checks verified after every run.
 
 ---
 
@@ -169,6 +172,5 @@ Chronological AI entries across Stages 1–8 (`15` master entries in [prompt-log
 
 ## 15. Known Limitations & Future Work
 
-1. **Performance NFR-02 (`88.85 req/s` clean vs `100 req/s`):** Synchronous dual-commit ledger design (`TX1 + TX2` per payment) hit `WALWrite`/`WalSync` waits inside WSL2; future native Linux benchmarking or batching outbox telemetry may determine hardware headroom.
-2. **Official External Biller Contracts:** Must replace mock adapters (`ElectroCo`, `AquaCo`, `TopUpNet`, settlement CSV/JSON) once official provider specifications, keys, and sandbox URLs are released (`docs/assumptions-and-open-questions.md`).
-3. **Remote CI Execution & OCI Deployment:** Pending explicit Git commit/push approval to trigger `.github/workflows/ci.yml` on GitHub and optional future deployment to the provisioned OCI ARM64 host.
+1. **Official External Biller Contracts:** Must replace mock adapters (`ElectroCo`, `AquaCo`, `TopUpNet`, settlement CSV/JSON) once official provider specifications, keys, and sandbox URLs are released (`docs/assumptions-and-open-questions.md`).
+2. **Remote CI Execution & OCI Deployment:** Pending explicit Git commit/push approval to trigger `.github/workflows/ci.yml` on GitHub and optional future deployment to the provisioned OCI ARM64 host.

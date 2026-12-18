@@ -16,25 +16,41 @@ export class IdempotentConsumerService {
   ): Promise<{ duplicate: boolean; result?: T }> {
     try {
       const result = await this.prisma.runInTransaction(async (tx) => {
-        const existing = await tx.consumedEvent.findUnique({
-          where: {
-            consumerName_eventId: {
+        if (typeof tx.consumedEvent.createMany === 'function') {
+          const inserted = await tx.consumedEvent.createMany({
+            data: [
+              {
+                consumerName,
+                eventId: event.eventId,
+                eventType: event.eventType,
+              },
+            ],
+            skipDuplicates: true,
+          });
+          if (inserted.count === 0) {
+            return { duplicate: true as const };
+          }
+        } else {
+          const existing = await tx.consumedEvent.findUnique({
+            where: {
+              consumerName_eventId: {
+                consumerName,
+                eventId: event.eventId,
+              },
+            },
+          });
+          if (existing) {
+            return { duplicate: true as const };
+          }
+
+          await tx.consumedEvent.create({
+            data: {
               consumerName,
               eventId: event.eventId,
+              eventType: event.eventType,
             },
-          },
-        });
-        if (existing) {
-          return { duplicate: true as const };
+          });
         }
-
-        await tx.consumedEvent.create({
-          data: {
-            consumerName,
-            eventId: event.eventId,
-            eventType: event.eventType,
-          },
-        });
 
         const inner = await handler(tx);
         return { duplicate: false as const, result: inner };

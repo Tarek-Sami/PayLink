@@ -18,6 +18,9 @@ export const MESSAGE_BROKER = Symbol('MESSAGE_BROKER');
 
 export interface MessageBrokerPort {
   publish(routingKey: string, event: PayLinkDomainEvent): Promise<void>;
+  publishBatch?(
+    items: ReadonlyArray<{ routingKey: string; event: PayLinkDomainEvent }>,
+  ): Promise<void>;
   subscribe(queue: string, handler: QueueMessageHandler): Promise<void>;
   isConnected(): boolean;
 }

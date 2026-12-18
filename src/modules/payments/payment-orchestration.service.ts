@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Inject,
   Injectable,
@@ -148,101 +149,54 @@ export class PaymentOrchestrationService {
       amount,
     });
 
+    const canUseSingleSqlFastPath =
+      typeof (this.prisma as { $queryRaw?: unknown }).$queryRaw ===
+        'function' &&
+      typeof this.walletService.holdFundsAtomicForUser === 'function' &&
+      typeof this.walletService.captureHoldAtomic === 'function';
+
     let preparedPayment: Payment;
     try {
-      preparedPayment = await this.prisma.runInTransaction(async (tx) => {
-        const created = await tx.payment.create({
-          data: {
-            referenceNo: `PAY-${randomUUID()}`,
-            userId: customerUserId,
-            agentId,
-            serviceId: service.id,
-            inquiryId,
-            idempotencyKey,
-            requestHash,
-            customerReference: dto.customerReference.trim(),
-            amount: amount.toDecimal(),
-            fee: fee.toDecimal(),
-            total: total.toDecimal(),
-            status: PaymentStatus.INITIATED,
-          },
+      if (canUseSingleSqlFastPath && !inquiryId && fraudDecision.allowed) {
+        preparedPayment = await this.preparePaymentWithHoldSingleSql({
+          actorUserId,
+          customerUserId,
+          agentId,
+          serviceId: service.id,
+          idempotencyKey,
+          requestHash,
+          customerReference: dto.customerReference.trim(),
+          amount,
+          fee,
+          total,
         });
-
-        if (inquiryId) {
-          await tx.billInquiry.update({
-            where: { id: inquiryId },
-            data: { status: InquiryStatus.CONSUMED },
-          });
-        }
-
-        if (!fraudDecision.allowed) {
-          const rejectedStatus = this.stateMachine.transition(
-            created.status,
-            PaymentStatus.REJECTED,
-          );
-          await this.auditService.record(
-            {
-              actorUserId,
-              action: 'PAYMENT_REJECTED_FRAUD',
-              entityType: 'PAYMENT',
-              entityReference: created.id.toString(),
-              reason: fraudDecision.reason ?? 'Fraud or limit check failed',
-            },
-            tx,
-          );
-          return tx.payment.update({
-            where: { id: created.id },
+      } else {
+        preparedPayment = await this.prisma.runInTransaction(async (tx) => {
+          const created = await tx.payment.create({
             data: {
-              status: rejectedStatus,
-              failureReason: fraudDecision.reason,
+              referenceNo: `PAY-${randomUUID()}`,
+              userId: customerUserId,
+              agentId,
+              serviceId: service.id,
+              inquiryId,
+              idempotencyKey,
+              requestHash,
+              customerReference: dto.customerReference.trim(),
+              amount: amount.toDecimal(),
+              fee: fee.toDecimal(),
+              total: total.toDecimal(),
+              status: PaymentStatus.INITIATED,
             },
           });
-        }
 
-        try {
-          if (typeof this.walletService.holdFundsAtomicForUser === 'function') {
-            await this.walletService.holdFundsAtomicForUser(
-              {
-                userId: customerUserId,
-                paymentId: created.id,
-                amount: total,
-                actorUserId,
-              },
-              tx,
-            );
-          } else {
-            const wallet = await tx.wallet.findUnique({
-              where: { userId: customerUserId },
+          if (inquiryId) {
+            await tx.billInquiry.update({
+              where: { id: inquiryId },
+              data: { status: InquiryStatus.CONSUMED },
             });
-            if (!wallet) {
-              throw new NotFoundException('Customer wallet not found');
-            }
-            await this.walletService.holdFunds(
-              {
-                walletId: wallet.id,
-                paymentId: created.id,
-                amount: total,
-                actorUserId,
-              },
-              tx,
-            );
           }
 
-          const heldStatus = this.stateMachine.transition(
-            created.status,
-            PaymentStatus.FUNDS_HELD,
-          );
-          const sentStatus = this.stateMachine.transition(
-            heldStatus,
-            PaymentStatus.SENT_TO_BILLER,
-          );
-
-          return tx.payment.update({
-            where: { id: created.id },
-            data: { status: sentStatus },
-          });
-        } catch (error: unknown) {
-          if (error instanceof InsufficientWalletBalanceException) {
+          if (!fraudDecision.allowed) {
             const rejectedStatus = this.stateMachine.transition(
               created.status,
               PaymentStatus.REJECTED,
@@ -250,10 +204,10 @@ export class PaymentOrchestrationService {
             await this.auditService.record(
               {
                 actorUserId,
-                action: 'PAYMENT_REJECTED_BALANCE',
+                action: 'PAYMENT_REJECTED_FRAUD',
                 entityType: 'PAYMENT',
                 entityReference: created.id.toString(),
-                reason: error.message,
+                reason: fraudDecision.reason ?? 'Fraud or limit check failed',
               },
               tx,
             );
@@ -261,13 +215,81 @@ export class PaymentOrchestrationService {
               where: { id: created.id },
               data: {
                 status: rejectedStatus,
-                failureReason: error.message,
+                failureReason: fraudDecision.reason,
               },
             });
           }
-          throw error;
-        }
-      });
+
+          try {
+            if (typeof this.walletService.holdFundsAtomicForUser === 'function') {
+              await this.walletService.holdFundsAtomicForUser(
+                {
+                  userId: customerUserId,
+                  paymentId: created.id,
+                  amount: total,
+                  actorUserId,
+                },
+                tx,
+              );
+            } else {
+              const wallet = await tx.wallet.findUnique({
+                where: { userId: customerUserId },
+              });
+              if (!wallet) {
+                throw new NotFoundException('Customer wallet not found');
+              }
+              await this.walletService.holdFunds(
+                {
+                  walletId: wallet.id,
+                  paymentId: created.id,
+                  amount: total,
+                  actorUserId,
+                },
+                tx,
+              );
+            }
+
+            const heldStatus = this.stateMachine.transition(
+              created.status,
+              PaymentStatus.FUNDS_HELD,
+            );
+            const sentStatus = this.stateMachine.transition(
+              heldStatus,
+              PaymentStatus.SENT_TO_BILLER,
+            );
+
+            return tx.payment.update({
+              where: { id: created.id },
+              data: { status: sentStatus },
+            });
+          } catch (error: unknown) {
+            if (error instanceof InsufficientWalletBalanceException) {
+              const rejectedStatus = this.stateMachine.transition(
+                created.status,
+                PaymentStatus.REJECTED,
+              );
+              await this.auditService.record(
+                {
+                  actorUserId,
+                  action: 'PAYMENT_REJECTED_BALANCE',
+                  entityType: 'PAYMENT',
+                  entityReference: created.id.toString(),
+                  reason: error.message,
+                },
+                tx,
+              );
+              return tx.payment.update({
+                where: { id: created.id },
+                data: {
+                  status: rejectedStatus,
+                  failureReason: error.message,
+                },
+              });
+            }
+            throw error;
+          }
+        });
+      }
     } catch (error: unknown) {
       if (this.isUniqueViolation(error)) {
         const winner = await this.prisma.payment.findUnique({
@@ -300,6 +322,24 @@ export class PaymentOrchestrationService {
       amount,
       inputPayload: dto.inputPayload,
     });
+
+    if (
+      canUseSingleSqlFastPath &&
+      !preparedPayment.agentId &&
+      billerResponse.outcome === 'COMPLETED'
+    ) {
+      const fastFinalized = await this.finalizeCompletedPaymentSingleSql(
+        preparedPayment,
+        actorUserId,
+        billerResponse.billerReference,
+      );
+      if (fastFinalized) {
+        return {
+          duplicate: false,
+          payment: this.serializePayment(fastFinalized),
+        };
+      }
+    }
 
     const finalized = await this.prisma.runInTransaction(async (tx) => {
       const locked = await tx.$queryRaw<{ id: bigint; status: PaymentStatus }[]>`
@@ -710,10 +750,17 @@ export class PaymentOrchestrationService {
   }
 
   private isUniqueViolation(error: unknown): boolean {
-    return (
-      error instanceof Prisma.PrismaClientKnownRequestError &&
-      error.code === 'P2002'
-    );
+    if (!(error instanceof Prisma.PrismaClientKnownRequestError)) {
+      return false;
+    }
+    if (error.code === 'P2002') {
+      return true;
+    }
+    if (error.code === 'P2010') {
+      const metaCode = (error.meta as { code?: string } | undefined)?.code;
+      return metaCode === '23505';
+    }
+    return false;
   }
 
   private async writeOutbox(
@@ -738,6 +785,256 @@ export class PaymentOrchestrationService {
         },
       },
     });
+  }
+
+  /**
+   * Executes payment creation, state validation, wallet FOR UPDATE hold, payment_holds,
+   * dual ledger entries, and audit log inside one atomic PostgreSQL CTE statement,
+   * removing interactive BEGIN/COMMIT waits without relaxing wallet locking or idempotency.
+   */
+  private async preparePaymentWithHoldSingleSql(input: {
+    actorUserId: bigint;
+    customerUserId: bigint;
+    agentId: bigint | null;
+    serviceId: bigint;
+    idempotencyKey: string;
+    requestHash: string;
+    customerReference: string;
+    amount: Money;
+    fee: Money;
+    total: Money;
+  }): Promise<Payment> {
+    const heldStatus = this.stateMachine.transition(
+      PaymentStatus.INITIATED,
+      PaymentStatus.FUNDS_HELD,
+    );
+    const sentStatus = this.stateMachine.transition(
+      heldStatus,
+      PaymentStatus.SENT_TO_BILLER,
+    );
+    const rejectedStatus = this.stateMachine.transition(
+      PaymentStatus.INITIATED,
+      PaymentStatus.REJECTED,
+    );
+
+    const referenceNo = `PAY-${randomUUID()}`;
+    const amtStr = input.amount.toString();
+    const feeStr = input.fee.toString();
+    const totalStr = input.total.toString();
+    const negTotalStr = input.total.negate().toString();
+
+    const rows = await this.prisma.$queryRaw<Payment[]>`
+      WITH locked_wallet AS (
+        SELECT id, user_id, currency, status, available_balance, held_balance
+        FROM wallets
+        WHERE user_id = ${input.customerUserId}
+        FOR UPDATE
+      ),
+      wallet_ok AS (
+        SELECT id, user_id, currency, status, available_balance, held_balance,
+               (available_balance >= CAST(${totalStr} AS DECIMAL(18,2))) AS has_funds
+        FROM locked_wallet
+        WHERE status = 'ACTIVE'::"WalletStatus"
+      ),
+      ins_payment AS (
+        INSERT INTO payments (
+          reference_no, user_id, agent_id, service_id, inquiry_id,
+          idempotency_key, request_hash, customer_reference,
+          amount, fee, total, status, failure_reason, updated_at
+        )
+        SELECT
+          ${referenceNo}, ${input.customerUserId}, ${input.agentId}, ${input.serviceId}, NULL,
+          ${input.idempotencyKey}, ${input.requestHash}, ${input.customerReference},
+          CAST(${amtStr} AS DECIMAL(18,2)), CAST(${feeStr} AS DECIMAL(18,2)), CAST(${totalStr} AS DECIMAL(18,2)),
+          CASE WHEN wo.has_funds THEN ${sentStatus}::"PaymentStatus" ELSE ${rejectedStatus}::"PaymentStatus" END,
+          CASE
+            WHEN wo.has_funds THEN NULL
+            ELSE 'Insufficient wallet balance: available ' || to_char(wo.available_balance, 'FM999999999999990.00') || ' EGP, required ' || ${totalStr} || ' EGP'
+          END,
+          NOW()
+        FROM wallet_ok wo
+        RETURNING
+          id, reference_no AS "referenceNo", user_id AS "userId", agent_id AS "agentId",
+          service_id AS "serviceId", inquiry_id AS "inquiryId", idempotency_key AS "idempotencyKey",
+          request_hash AS "requestHash", biller_reference AS "billerReference",
+          customer_reference AS "customerReference", amount, fee, total, status,
+          failure_reason AS "failureReason", retry_count AS "retryCount",
+          next_retry_at AS "nextRetryAt", created_at AS "createdAt", updated_at AS "updatedAt"
+      ),
+      updated_wallet AS (
+        UPDATE wallets w
+        SET available_balance = wo.available_balance - CAST(${totalStr} AS DECIMAL(18,2)),
+            held_balance = wo.held_balance + CAST(${totalStr} AS DECIMAL(18,2)),
+            version = w.version + 1,
+            updated_at = NOW()
+        FROM wallet_ok wo
+        WHERE w.id = wo.id AND wo.has_funds
+        RETURNING w.id, w.available_balance AS next_available, w.held_balance AS next_held
+      ),
+      ins_hold AS (
+        INSERT INTO payment_holds (payment_id, wallet_id, amount, status)
+        SELECT p.id, uw.id, CAST(${totalStr} AS DECIMAL(18,2)), 'HELD'::"HoldStatus"
+        FROM ins_payment p
+        CROSS JOIN updated_wallet uw
+      ),
+      ins_ledger AS (
+        INSERT INTO ledger_entries (wallet_id, payment_id, entry_type, balance_type, amount, balance_after, reference)
+        SELECT uw.id, p.id, 'HOLD_RESERVE'::"LedgerEntryType", v.balance_type::"BalanceType", v.delta, v.balance_after,
+               'PAY:' || p.id::text || ':HOLD_RESERVE:' || v.balance_type
+        FROM ins_payment p
+        CROSS JOIN updated_wallet uw
+        CROSS JOIN LATERAL (
+          VALUES
+            ('AVAILABLE', CAST(${negTotalStr} AS DECIMAL(18,2)), uw.next_available),
+            ('HELD',      CAST(${totalStr} AS DECIMAL(18,2)),    uw.next_held)
+        ) AS v(balance_type, delta, balance_after)
+      ),
+      ins_audit AS (
+        INSERT INTO audit_logs (actor_user_id, action, entity_type, entity_reference, reason, metadata)
+        SELECT
+          ${input.actorUserId},
+          CASE WHEN wo.has_funds THEN 'FUNDS_HELD' ELSE 'PAYMENT_REJECTED_BALANCE' END,
+          'PAYMENT',
+          p.id::text,
+          CASE WHEN wo.has_funds THEN 'Reserve funds prior to calling biller' ELSE p."failureReason" END,
+          CASE
+            WHEN wo.has_funds THEN jsonb_build_object('walletId', wo.id::text, 'amount', ${totalStr}::text)
+            ELSE CAST(NULL AS JSONB)
+          END
+        FROM ins_payment p
+        CROSS JOIN wallet_ok wo
+      )
+      SELECT * FROM ins_payment
+    `;
+
+    if (rows[0]) {
+      return rows[0];
+    }
+
+    const wallet = await this.prisma.wallet.findUnique({
+      where: { userId: input.customerUserId },
+    });
+    if (!wallet) {
+      throw new NotFoundException('Customer wallet not found');
+    }
+    throw new ConflictException(`Wallet is ${wallet.status}`);
+  }
+
+  /**
+   * Captures held funds, writes ledger & audit rows, transitions the payment to COMPLETED,
+   * and records the payment.completed outbox event in one atomic SQL statement.
+   * Returns null if a concurrent async callback already transitioned the payment out of SENT_TO_BILLER.
+   */
+  private async finalizeCompletedPaymentSingleSql(
+    preparedPayment: Payment,
+    actorUserId: bigint,
+    billerReference?: string,
+  ): Promise<Payment | null> {
+    const nextStatus = this.stateMachine.transition(
+      PaymentStatus.SENT_TO_BILLER,
+      PaymentStatus.COMPLETED,
+    );
+    const paymentIdStr = preparedPayment.id.toString();
+    const eventId = randomUUID();
+    const outboxPayload = JSON.stringify({
+      paymentId: paymentIdStr,
+      referenceNo: preparedPayment.referenceNo,
+      userId: preparedPayment.userId.toString(),
+      status: nextStatus,
+      amount: Money.of(preparedPayment.amount).toString(),
+      fee: Money.of(preparedPayment.fee).toString(),
+      total: Money.of(preparedPayment.total).toString(),
+      failureReason: preparedPayment.failureReason,
+    });
+    const billerRefParam = billerReference ?? null;
+
+    const rows = await this.prisma.$queryRaw<
+      Array<Payment & { lockedStatus: PaymentStatus }>
+    >`
+      WITH locked_payment AS (
+        SELECT id, status, biller_reference
+        FROM payments
+        WHERE id = ${preparedPayment.id}
+        FOR UPDATE
+      ),
+      target_hold AS (
+        SELECT h.id, h.payment_id, h.wallet_id, h.amount, h.status
+        FROM payment_holds h
+        JOIN locked_payment lp ON lp.id = h.payment_id
+        WHERE lp.status = 'SENT_TO_BILLER'::"PaymentStatus"
+      ),
+      locked_wallet AS (
+        SELECT w.id, w.user_id, w.currency, w.status, w.available_balance, w.held_balance,
+               th.id AS hold_id, th.amount AS hold_amount, th.status AS hold_status
+        FROM target_hold th
+        JOIN wallets w ON w.id = th.wallet_id
+        FOR UPDATE OF w
+      ),
+      updated_wallet AS (
+        UPDATE wallets w
+        SET held_balance = lw.held_balance - lw.hold_amount,
+            version = w.version + 1,
+            updated_at = NOW()
+        FROM locked_wallet lw
+        WHERE w.id = lw.id
+          AND lw.hold_status = 'HELD'::"HoldStatus"
+          AND lw.status = 'ACTIVE'::"WalletStatus"
+          AND lw.held_balance >= lw.hold_amount
+        RETURNING w.id, w.held_balance AS next_held, lw.hold_id, lw.hold_amount
+      ),
+      upd_hold AS (
+        UPDATE payment_holds ph
+        SET status = 'CAPTURED'::"HoldStatus"
+        FROM updated_wallet uw
+        WHERE ph.id = uw.hold_id
+      ),
+      ins_ledger AS (
+        INSERT INTO ledger_entries (wallet_id, payment_id, entry_type, balance_type, amount, balance_after, reference)
+        SELECT uw.id, ${preparedPayment.id}, 'CHARGE_CAPTURE'::"LedgerEntryType", 'HELD'::"BalanceType",
+               -uw.hold_amount, uw.next_held, 'PAY:' || ${paymentIdStr} || ':CHARGE_CAPTURE:HELD'
+        FROM updated_wallet uw
+      ),
+      ins_audit AS (
+        INSERT INTO audit_logs (actor_user_id, action, entity_type, entity_reference, reason, metadata)
+        SELECT ${actorUserId}, 'HOLD_CAPTURED', 'PAYMENT', ${paymentIdStr},
+               'Finalize charge on completed payment',
+               jsonb_build_object('walletId', uw.id::text, 'amount', to_char(uw.hold_amount, 'FM999999999999990.00'))
+        FROM updated_wallet uw
+      ),
+      upd_payment AS (
+        UPDATE payments p
+        SET status = ${nextStatus}::"PaymentStatus",
+            biller_reference = COALESCE(${billerRefParam}, p.biller_reference),
+            next_retry_at = NULL,
+            updated_at = NOW()
+        FROM updated_wallet uw
+        WHERE p.id = ${preparedPayment.id}
+        RETURNING
+          p.id, p.reference_no AS "referenceNo", p.user_id AS "userId", p.agent_id AS "agentId",
+          p.service_id AS "serviceId", p.inquiry_id AS "inquiryId", p.idempotency_key AS "idempotencyKey",
+          p.request_hash AS "requestHash", p.biller_reference AS "billerReference",
+          p.customer_reference AS "customerReference", p.amount, p.fee, p.total, p.status,
+          p.failure_reason AS "failureReason", p.retry_count AS "retryCount",
+          p.next_retry_at AS "nextRetryAt", p.created_at AS "createdAt", p.updated_at AS "updatedAt"
+      ),
+      ins_outbox AS (
+        INSERT INTO outbox_events (event_id, event_type, aggregate_id, payload)
+        SELECT ${eventId}, 'payment.completed', up.id::text, CAST(${outboxPayload} AS JSONB)
+        FROM upd_payment up
+      )
+      SELECT lp.status AS "lockedStatus", up.*
+      FROM locked_payment lp
+      LEFT JOIN upd_payment up ON up.id = lp.id
+    `;
+
+    const row = rows[0];
+    if (!row) {
+      throw new NotFoundException('Payment disappeared');
+    }
+    if (row.id) {
+      return row;
+    }
+    return null;
   }
 
   private serializePayment(payment: Payment) {
